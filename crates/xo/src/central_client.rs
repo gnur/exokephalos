@@ -24,6 +24,8 @@ pub enum CentralClientStatus {
 pub struct CentralClient {
     shutdown: watch::Sender<bool>,
     status: watch::Receiver<CentralClientStatus>,
+    synchronized_tx: watch::Sender<bool>,
+    synchronized: watch::Receiver<bool>,
     task: JoinHandle<()>,
 }
 
@@ -68,6 +70,7 @@ impl CentralClient {
         ControlMessage::client_hello(&client_id).validate()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (status_tx, status) = watch::channel(CentralClientStatus::Connecting);
+        let (synchronized_tx, synchronized) = watch::channel(false);
         let task = tokio::spawn(run(
             endpoint,
             client_id,
@@ -75,10 +78,13 @@ impl CentralClient {
             access_token,
             shutdown_rx,
             status_tx,
+            synchronized_tx.clone(),
         ));
         Ok(Self {
             shutdown,
             status,
+            synchronized_tx,
+            synchronized,
             task,
         })
     }
@@ -91,6 +97,48 @@ impl CentralClient {
     #[must_use]
     pub fn subscribe_status(&self) -> watch::Receiver<CentralClientStatus> {
         self.status.clone()
+    }
+
+    pub async fn wait_connected(&self, timeout: Duration) -> Result<()> {
+        let mut status = self.subscribe_status();
+        tokio::time::timeout(timeout, async {
+            loop {
+                match status.borrow().clone() {
+                    CentralClientStatus::Connected => return Ok(()),
+                    CentralClientStatus::Offline(error) => {
+                        bail!("central synchronization failed: {error}");
+                    }
+                    CentralClientStatus::Connecting | CentralClientStatus::Stopped => {}
+                }
+                status
+                    .changed()
+                    .await
+                    .context("central sync status stopped")?;
+            }
+        })
+        .await
+        .context("timed out waiting for central server connection")?
+    }
+
+    pub async fn wait_synchronized(&self, timeout: Duration) -> Result<()> {
+        let mut synchronized = self.synchronized.clone();
+        tokio::time::timeout(timeout, async {
+            loop {
+                if *synchronized.borrow() {
+                    return Ok(());
+                }
+                synchronized
+                    .changed()
+                    .await
+                    .context("central sync completion status stopped")?;
+            }
+        })
+        .await
+        .context("timed out waiting for initial central synchronization")?
+    }
+
+    pub fn mark_dirty(&self) {
+        let _ = self.synchronized_tx.send(false);
     }
 
     pub async fn shutdown(self) -> Result<()> {
@@ -107,6 +155,7 @@ async fn run(
     access_token: Option<String>,
     mut shutdown: watch::Receiver<bool>,
     status: watch::Sender<CentralClientStatus>,
+    synchronized: watch::Sender<bool>,
 ) {
     let mut delay = Duration::from_millis(250);
     loop {
@@ -115,6 +164,7 @@ async fn run(
             return;
         }
         let _ = status.send(CentralClientStatus::Connecting);
+        let _ = synchronized.send(false);
         match synchronize_once(
             endpoint.as_str(),
             &client_id,
@@ -122,6 +172,7 @@ async fn run(
             access_token.as_deref(),
             &mut shutdown,
             &status,
+            &synchronized,
         )
         .await
         {
@@ -159,6 +210,7 @@ async fn synchronize_once(
     access_token: Option<&str>,
     shutdown: &mut watch::Receiver<bool>,
     status: &watch::Sender<CentralClientStatus>,
+    synchronized: &watch::Sender<bool>,
 ) -> Result<()> {
     let request = authenticated_request(endpoint, access_token)?;
     let (socket, _) = tokio_tungstenite::connect_async(request)
@@ -210,6 +262,7 @@ async fn synchronize_once(
             event = events.recv() => {
                 match event {
                     Ok(ReplicaEvent::ContentChanged) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = synchronized.send(false);
                         if let Some(message) = replica.generate_sync_message(&mut sync_state).await {
                             sender.send(Message::Binary(message.into())).await?;
                         }
@@ -221,9 +274,15 @@ async fn synchronize_once(
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(message))) => {
+                        let _ = synchronized.send(false);
                         replica.receive_sync_message(&mut sync_state, &message).await?;
                         if let Some(message) = replica.generate_sync_message(&mut sync_state).await {
                             sender.send(Message::Binary(message.into())).await?;
+                        } else if !sync_state.in_flight
+                            && sync_state.have_responded
+                            && sync_state.their_heads.is_some()
+                        {
+                            let _ = synchronized.send(true);
                         }
                     }
                     Some(Ok(Message::Text(control))) => match ControlMessage::decode(&control)? {

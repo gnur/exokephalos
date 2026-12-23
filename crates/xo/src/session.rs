@@ -214,6 +214,20 @@ impl WorkspaceSession {
         Ok(snapshot)
     }
 
+    /// Wait until the Automerge sync exchange has acknowledged the current local state.
+    pub async fn wait_for_sync(&self) -> Result<()> {
+        let client = self
+            .client
+            .as_ref()
+            .context("workspace session has no central server")?;
+        client
+            .wait_connected(std::time::Duration::from_secs(30))
+            .await?;
+        client
+            .wait_synchronized(std::time::Duration::from_secs(60))
+            .await
+    }
+
     pub async fn behavior(&mut self) -> Result<WorkspaceBehavior> {
         let records = WorkspaceRecords::new(self.replica.as_ref());
         let configs = records.list_configs().await?;
@@ -375,6 +389,9 @@ impl WorkspaceSession {
     }
 
     async fn commit(&mut self, note: &Note, deleted: bool) -> Result<RevisionId> {
+        if let Some(client) = &self.client {
+            client.mark_dirty();
+        }
         let records = WorkspaceRecords::new(self.replica.as_ref());
         let mut predecessors = BTreeSet::new();
         if let Some(resolved) = records.load_note(&note.id).await? {

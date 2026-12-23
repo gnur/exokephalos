@@ -82,6 +82,12 @@ async fn two_native_replicas_converge_through_the_central_server() -> Result<()>
     )?;
     wait_connected(&first_client).await?;
     wait_connected(&second_client).await?;
+    first_client
+        .wait_synchronized(Duration::from_secs(10))
+        .await?;
+    second_client
+        .wait_synchronized(Duration::from_secs(10))
+        .await?;
 
     first
         .put_record("test/native-convergence", b"central".to_vec())
@@ -130,6 +136,7 @@ async fn two_native_replicas_converge_through_the_central_server() -> Result<()>
                     body: "through the WebSocket server".to_owned(),
                 })
                 .await?;
+            first_tui.wait_for_sync().await?;
             let mut tui_converged = false;
             for _ in 0..200 {
                 if second_tui

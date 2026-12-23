@@ -172,6 +172,27 @@ curl -X POST '{{BASE_URL}}/api/webhook/github' \
   --data '{"event":"created","repository":"example"}'
 ```
 
+### Image uploads and private assets
+
+- `POST {{BASE_URL}}/api/assets` (`xo:write`): send raw image bytes, not multipart or JSON. Set `Content-Type` to `image/png`, `image/jpeg`, `image/gif`, `image/webp`, or `application/octet-stream`. The actual bytes are validated independently of this header.
+- Maximum upload: 10 MiB, 8192 pixels per dimension, and 16 million pixels. Files are decoded with allocation limits and re-encoded as PNG without original metadata. Animated files become a static first frame. SVG, HTML, and invalid images are rejected. Normalized output is limited to 32 MiB. Concurrent processing is limited; retry HTTP 429 later.
+- Success: HTTP 201 JSON containing `id`, `mime`, `size`, `path`, `url`, and `markdown`. Paths are generated from the normalized content hash; original filenames are not used. Identical normalized images share an asset.
+- `GET` or `HEAD {{BASE_URL}}/api/assets/{id}.png` requires `xo:read`. Upload permission alone does not grant download permission. Assets are private to authorized workspace readers, not publicly shareable or isolated per note/user. Downloads use `private, no-store`, `nosniff`, same-origin resource policy, and a restrictive CSP. Do not put bearer tokens in image URLs.
+- Insert the returned `markdown` into an item's body (create with `POST /api/item/note`, or patch with `PATCH /api/items/{id}`). The canonical Markdown reference is `![image](assets/{id}.png)`; it works with the native projection and the authenticated web preview. The returned `url` is for authenticated API download clients.
+- In the web interface, open a note's editor, choose **Upload image**, then save the note after its Markdown link is inserted. Uploading requires a connection. Cancelling an edit does not delete the already uploaded asset. Browser preview images are fetched with authorization headers and are not cached for offline use; native replicas synchronize the asset bytes into the projection.
+
+```console
+curl '{{BASE_URL}}/api/assets' \
+  -H 'Authorization: Bearer TOKEN' \
+  -H 'Content-Type: image/jpeg' \
+  --data-binary @photo.jpg
+# Save the returned markdown in the item body, then download using the returned url:
+curl '{{BASE_URL}}/api/assets/RETURNED_ID.png' \
+  -H 'Authorization: Bearer TOKEN' --output photo.png
+```
+
+Errors include 401 (missing/insufficient credentials), 413 (upload too large), 415 (unsupported content type), 422 (invalid image or decoded image limit), 408 (slow upload), and 429 (processing slots busy). Configure reverse-proxy rate limits and storage quotas for trusted workspace writers. API assets do not have a public listing or deletion endpoint.
+
 ### Item endpoints
 
 - `GET /api/items/{id}` (`xo:read`): read an item as `{"frontmatter":{},"body":["segment"]}`.

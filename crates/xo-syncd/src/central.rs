@@ -117,6 +117,30 @@ impl CentralWorkspace {
             .map(revision_note))
     }
 
+    pub async fn store_image(&self, bytes: Vec<u8>) -> Result<xo_core::AssetRecord> {
+        let _mutation = self.mutation.lock().await;
+        let id = xo_core::AssetId::new(blake3::hash(&bytes).to_hex().to_string());
+        let records = WorkspaceRecords::new(self.replica.as_ref());
+        if let Some(asset) = records.get_asset(&id).await? {
+            return Ok(asset.record);
+        }
+        let path = format!("assets/{id}.png");
+        let record = records.put_asset(id, "image/png", path, bytes).await?;
+        let _ = self
+            .notifications
+            .send(WorkspaceNotification::DocumentChanged);
+        Ok(record)
+    }
+
+    pub async fn image(
+        &self,
+        id: &xo_core::AssetId,
+    ) -> Result<Option<xo_core::projection::ProjectedAsset>> {
+        Ok(WorkspaceRecords::new(self.replica.as_ref())
+            .get_asset(id)
+            .await?)
+    }
+
     pub async fn patch_item(
         &self,
         note_id: &NoteId,

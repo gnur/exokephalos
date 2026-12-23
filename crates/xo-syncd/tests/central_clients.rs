@@ -45,6 +45,61 @@ impl Drop for Server {
 }
 
 #[tokio::test]
+async fn uploaded_images_synchronize_into_the_native_projection() -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let directory = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    drop(listener);
+    let state = directory.path().join("server");
+    let _server = Server::start(&state, address)?;
+    wait_for_workspace_id(&state.join("workspace-id")).await?;
+    let base = format!("http://{address}");
+    let projection = directory.path().join("projection");
+    let session = WorkspaceSession::open_central(
+        &directory.path().join("client"),
+        &base,
+        projection.clone(),
+        xo_core::ClientId::parse("image-client")?,
+    )
+    .await?;
+    session.wait_for_sync().await?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(8, 8).write_to(&mut png, image::ImageFormat::Png)?;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/api/assets"))
+        .header("content-type", "image/png")
+        .body(png.into_inner())
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let value: serde_json::Value = serde_json::from_slice(&response.bytes().await?)?;
+    let path = value["path"].as_str().context("asset path")?;
+    let mut materialized = false;
+    for _ in 0..200 {
+        let snapshot = session.snapshot().await?;
+        if snapshot
+            .assets
+            .iter()
+            .any(|asset| asset.record.materialized_path == path)
+        {
+            let bytes = std::fs::read(projection.join(path))?;
+            assert!(image::load_from_memory(&bytes).is_ok());
+            materialized = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        materialized,
+        "uploaded image did not reach the native projection"
+    );
+    session.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn two_native_replicas_converge_through_the_central_server() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();

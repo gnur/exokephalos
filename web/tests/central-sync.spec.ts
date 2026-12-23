@@ -23,6 +23,65 @@ async function wipe(context: BrowserContext) {
   await context.clearCookies();
 }
 
+test('uploads an image from the editor and serves the private preview', async ({ page, request }) => {
+  const title = `Image ${Date.now()}`;
+  const token = 'test-only-browser-token';
+  await page.addInitScript((accessToken) => {
+    localStorage.setItem('xo-oidc-tokens', JSON.stringify({ access_token: accessToken, expires_at: Date.now() + 3600_000 }));
+  }, token);
+  await page.route('**/.well-known/xo-configuration', (route) => route.fulfill({ json: {
+    issuer: 'https://id.example.test', client_id: 'test', resource: 'xo', scopes: [],
+  } }));
+  await page.route('https://id.example.test/.well-known/openid-configuration', (route) => route.fulfill({ json: {
+    authorization_endpoint: 'https://id.example.test/authorize', token_endpoint: 'https://id.example.test/token',
+  } }));
+  const privateRequests: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.startsWith('/api/assets')) {
+      expect(request.url()).not.toContain(token);
+      expect(request.headers().authorization).toBe(`Bearer ${token}`);
+      privateRequests.push(request.method());
+    }
+  });
+  await connect(page, 'image-uploader');
+  const png = Buffer.from(await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    canvas.getContext('2d')!.fillRect(0, 0, 1, 1);
+    return canvas.toDataURL('image/png').split(',')[1];
+  }), 'base64');
+  await page.getByRole('button', { name: 'New note' }).click();
+  await page.getByRole('textbox', { name: 'Title', exact: true }).fill(title);
+  await page.getByLabel('Frontmatter and Markdown').fill(`---\ntitle: ${title}\ntype: note\n---\nAn uploaded image`);
+  await page.getByLabel('Upload image', { exact: true }).setInputFiles({ name: 'photo.png', mimeType: 'image/png', buffer: png });
+  await expect(page.getByLabel('Frontmatter and Markdown')).toHaveValue(/!\[image\]\(assets\/[a-f0-9]{64}\.png\)/);
+  const draft = await page.getByLabel('Frontmatter and Markdown').inputValue();
+  const filename = /assets\/([a-f0-9]{64}\.png)/.exec(draft)![1];
+  await page.getByRole('button', { name: 'Save note' }).click();
+  await page.getByText(title, { exact: true }).click();
+  const image = page.locator('.markdown-preview img');
+  await expect(image).toHaveAttribute('src', /^blob:/);
+  await expect.poll(() => image.evaluate((element) => (element as HTMLImageElement).naturalWidth)).toBe(1);
+  const downloaded = await request.get(`/api/assets/${filename}`);
+  expect(downloaded.ok()).toBeTruthy();
+  expect(downloaded.headers()['content-type']).toBe('image/png');
+  expect(downloaded.headers()['cache-control']).toBe('private, no-store');
+  await page.reload();
+  await expect(page.locator('.markdown-preview img')).toHaveAttribute('src', /^blob:/);
+  expect(privateRequests).toContain('POST');
+  expect(privateRequests).toContain('GET');
+});
+
+test('image upload errors leave the editor draft intact', async ({ page }) => {
+  await connect(page, 'invalid-image-uploader');
+  await page.getByRole('button', { name: 'New note' }).click();
+  const draft = '---\ntitle: Retain draft\ntype: note\n---\nDo not discard';
+  await page.getByLabel('Frontmatter and Markdown').fill(draft);
+  await page.getByLabel('Upload image', { exact: true }).setInputFiles({ name: 'invalid.png', mimeType: 'image/png', buffer: Buffer.from('<svg></svg>') });
+  await expect(page.getByRole('alert')).toContainText('unsupported image format');
+  await expect(page.getByLabel('Frontmatter and Markdown')).toHaveValue(draft);
+});
+
 test('restores the durable Automerge replica before reconnecting', async ({ page, context }) => {
   const title = `Durable ${Date.now()}`;
   await connect(page, 'durable-browser');

@@ -23,8 +23,8 @@ use crate::auth::{Authenticator, READ_PERMISSION, SYNC_PERMISSION, WRITE_PERMISS
 use crate::central::CentralWorkspace;
 
 type Body = Full<Bytes>;
-const MAX_API_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_API_BODY_SIZE: usize = 1024 * 1024;
+static IMAGE_UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +146,22 @@ async fn handle(
             websocket_upgrade(&mut request, workspace, &sockets, socket_shutdown)
         }
         (&Method::GET, "/api/api-keys") => api_keys_list(&auth, &request).await,
+        (&Method::POST, "/api/assets") => {
+            if let Err(error) = authorize_request(&auth, &request, WRITE_PERMISSION).await {
+                return error;
+            }
+            upload_image(request, &workspace).await
+        }
+        (method, path) if path.starts_with("/api/assets/") => {
+            if let Err(error) = authorize_request(&auth, &request, READ_PERMISSION).await {
+                return error;
+            }
+            if *method != Method::GET && *method != Method::HEAD {
+                json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+            } else {
+                serve_image(path, *method == Method::HEAD, &workspace).await
+            }
+        }
         (&Method::POST, "/api/api-keys") => api_keys_create(&auth, request).await,
         (&Method::DELETE, path) if path.starts_with("/api/api-keys/") => {
             api_keys_remove(&auth, path, &request).await
@@ -663,11 +679,15 @@ fn apply_item_patch(
     Ok((Some(frontmatter), Some(body)))
 }
 
-async fn read_body_limited(mut body: Incoming) -> Result<Bytes, Response<Body>> {
+async fn read_body_limited(body: Incoming) -> Result<Bytes, Response<Body>> {
+    read_body_with_limit(body, MAX_API_BODY_SIZE).await
+}
+
+async fn read_body_with_limit(mut body: Incoming, limit: usize) -> Result<Bytes, Response<Body>> {
     if body
         .size_hint()
         .upper()
-        .is_some_and(|size| size > MAX_API_BODY_BYTES)
+        .is_some_and(|size| size > u64::try_from(limit).unwrap_or(u64::MAX))
     {
         return Err(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -679,7 +699,7 @@ async fn read_body_limited(mut body: Incoming) -> Result<Bytes, Response<Body>> 
         let frame = frame
             .map_err(|_| json_error(StatusCode::BAD_REQUEST, "could not read request body"))?;
         if let Ok(data) = frame.into_data() {
-            if bytes.len().saturating_add(data.len()) > MAX_API_BODY_SIZE {
+            if bytes.len().saturating_add(data.len()) > limit {
                 return Err(json_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "request body too large",
@@ -689,6 +709,117 @@ async fn read_body_limited(mut body: Incoming) -> Result<Bytes, Response<Body>> 
         }
     }
     Ok(Bytes::from(bytes))
+}
+
+async fn upload_image(request: Request<Incoming>, workspace: &CentralWorkspace) -> Response<Body> {
+    let Ok(permit) = IMAGE_UPLOAD_SLOTS.try_acquire() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many image uploads; retry later",
+        );
+    };
+    let content_type = request
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        content_type.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/octet-stream"
+    ) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send raw PNG, JPEG, GIF, or WebP bytes",
+        );
+    }
+    let bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        read_body_with_limit(request.into_body(), crate::assets::MAX_UPLOAD_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(response)) => return response,
+        Err(_) => return json_error(StatusCode::REQUEST_TIMEOUT, "image upload timed out"),
+    };
+    // Keep the concurrency permit until decoding finishes, even if this request is cancelled.
+    let normalized = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::assets::normalize(&bytes)
+    })
+    .await;
+    let bytes = match normalized {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(message)) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
+        Err(error) => return internal_error(&error),
+    };
+    match workspace.store_image(bytes).await {
+        Ok(record) => {
+            let filename = format!("{}.png", record.id);
+            let url = format!("/api/assets/{filename}");
+            let mut response = json_response(
+                StatusCode::CREATED,
+                &serde_json::json!({
+                    "id": record.id, "mime": record.mime, "size": record.size,
+                    "path": record.materialized_path, "url": url,
+                    "markdown": format!("![image](assets/{filename})"),
+                }),
+            );
+            response.headers_mut().insert(
+                "cache-control",
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+        Err(error) => internal_error(&error),
+    }
+}
+
+async fn serve_image(path: &str, head: bool, workspace: &CentralWorkspace) -> Response<Body> {
+    let Some(id) = path
+        .strip_prefix("/api/assets/")
+        .and_then(crate::assets::parse_filename)
+    else {
+        return json_error(StatusCode::NOT_FOUND, "asset not found");
+    };
+    let asset = match workspace.image(&id).await {
+        Ok(Some(asset)) => asset,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "asset not found"),
+        Err(error) => return internal_error(&error),
+    };
+    // Sync clients can publish records too. Do not trust their MIME or extension as content.
+    if asset.record.mime != "image/png"
+        || asset.record.blob_hash != id.as_str()
+        || asset.bytes.len() > crate::assets::MAX_STORED_BYTES
+        || !asset.bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || asset.record.materialized_path != format!("assets/{id}.png")
+    {
+        return json_error(StatusCode::NOT_FOUND, "asset not found");
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "image/png")
+        .header("content-length", asset.bytes.len())
+        .header(
+            "content-disposition",
+            format!("inline; filename=\"{id}.png\""),
+        )
+        .header("cache-control", "private, no-store")
+        .header("vary", "Authorization")
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .header("cross-origin-resource-policy", "same-origin")
+        .body(Full::new(if head {
+            Bytes::new()
+        } else {
+            Bytes::from(asset.bytes)
+        }))
+        .expect("valid asset response")
 }
 
 fn json_response(status: StatusCode, value: &impl Serialize) -> Response<Body> {
@@ -703,6 +834,7 @@ fn unauthorized(message: &str) -> Response<Body> {
         .status(StatusCode::UNAUTHORIZED)
         .header("content-type", "application/json")
         .header("www-authenticate", "Bearer")
+        .header("cache-control", "no-store")
         .header("x-content-type-options", "nosniff")
         .body(Full::new(Bytes::from(
             serde_json::json!({ "error": message }).to_string(),
@@ -848,6 +980,178 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
         response
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn private_image_upload_download_and_permissions() {
+        use std::collections::BTreeSet;
+        use std::io::Cursor;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = CentralWorkspace::open(directory.path()).unwrap();
+        let mut auth = Authenticator::deny_for_tests();
+        let Authenticator::Oidc { api_keys, .. } = &mut auth else {
+            unreachable!()
+        };
+        *api_keys = Arc::new(crate::api_keys::ApiKeys::open(directory.path()).unwrap());
+        let read = api_keys
+            .create("test", "reader", BTreeSet::from([READ_PERMISSION.into()]))
+            .unwrap()
+            .token;
+        let write = api_keys
+            .create("test", "writer", BTreeSet::from([WRITE_PERMISSION.into()]))
+            .unwrap()
+            .token;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(serve(
+            listener,
+            Arc::clone(&workspace),
+            Arc::new(auth),
+            shutdown_rx,
+        ));
+        let client = reqwest::Client::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbImage::new(8, 8)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+
+        let uploaded = client
+            .post(format!("{base}/api/assets"))
+            .bearer_auth(&write)
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(uploaded.status(), StatusCode::CREATED);
+        let value: serde_json::Value =
+            serde_json::from_slice(&uploaded.bytes().await.unwrap()).unwrap();
+        let url = format!("{base}{}", value["url"].as_str().unwrap());
+        assert!(
+            value["markdown"]
+                .as_str()
+                .unwrap()
+                .starts_with("![image](assets/")
+        );
+        let fetched = client.get(&url).bearer_auth(&read).send().await.unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        assert_eq!(fetched.headers()["content-type"], "image/png");
+        assert_eq!(fetched.headers()["cache-control"], "private, no-store");
+        assert_eq!(fetched.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(
+            fetched.headers()["cross-origin-resource-policy"],
+            "same-origin"
+        );
+        assert!(
+            fetched.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("sandbox")
+        );
+        let downloaded = fetched.bytes().await.unwrap();
+        assert!(image::load_from_memory(&downloaded).is_ok());
+        let head = client.head(&url).bearer_auth(&read).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()["content-length"].to_str().unwrap(),
+            downloaded.len().to_string()
+        );
+        assert!(head.bytes().await.unwrap().is_empty());
+
+        for token in [None, Some(write.as_str())] {
+            let mut request = client.get(&url);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("{url}?access_token={read}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for token in [None, Some(read.as_str())] {
+            let mut request = client
+                .post(format!("{base}/api/assets"))
+                .header("content-type", "image/png")
+                .body(png.clone());
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let invalid = client
+            .post(format!("{base}/api/assets"))
+            .bearer_auth(&write)
+            .header("content-type", "image/png")
+            .body("<svg></svg>")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let unsupported = client
+            .post(format!("{base}/api/assets"))
+            .bearer_auth(&write)
+            .header("content-type", "image/svg+xml")
+            .body("<svg></svg>")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let too_large = request(address, &format!(
+            "POST /api/assets HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {write}\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            crate::assets::MAX_UPLOAD_BYTES + 1,
+        )).await;
+        assert!(too_large.starts_with("HTTP/1.1 413"));
+        let duplicate = client
+            .post(format!("{base}/api/assets"))
+            .bearer_auth(&write)
+            .header("content-type", "image/png")
+            .body(png)
+            .send()
+            .await
+            .unwrap();
+        let duplicate: serde_json::Value =
+            serde_json::from_slice(&duplicate.bytes().await.unwrap()).unwrap();
+        assert_eq!(value["id"], duplicate["id"]);
+        let traversal = request(address, &format!("GET /api/assets/%2e%2e/test.png HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {read}\r\nConnection: close\r\n\r\n")).await;
+        assert!(traversal.starts_with("HTTP/1.1 404"));
+        let llm = client
+            .get(format!("{base}/llm.txt"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(llm.contains("Image uploads and private assets"));
+        assert!(llm.contains("/api/assets"));
+
+        let _ = shutdown_tx.send(());
+        task.await.unwrap().unwrap();
+        drop(workspace);
+        let reopened = CentralWorkspace::open(directory.path()).unwrap();
+        let stored = reopened
+            .image(&xo_core::AssetId::new(value["id"].as_str().unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.bytes.as_slice(), downloaded.as_ref());
     }
 
     #[tokio::test]

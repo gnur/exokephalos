@@ -168,6 +168,23 @@ complete backup. Back up both server state (`~/.local/share/xo-syncd`) and each
 native client's state (`~/.local/share/xo`) with the corresponding process
 stopped. Do not run two native processes against one client state directory.
 
+### Image uploads
+
+In the web Markdown editor, choose **Upload image**, select a PNG, JPEG, GIF, or
+WebP, then save the note. Uploads require connectivity and insert a portable
+`![image](assets/CONTENT_HASH.png)` reference. Files are limited to 10 MiB,
+8192 pixels per side, and 16 million pixels; metadata is removed and animation
+becomes a static PNG. Uploaded assets synchronize to native projections.
+
+API clients can `POST` raw bytes to `/api/assets` with `xo:write`, then use
+the returned `markdown` in a note. `GET`/`HEAD /api/assets/ID.png` requires
+`xo:read`; links are not public. Browser previews fetch assets privately with
+bearer headers and do not cache images for offline viewing. All authorized
+workspace readers can read assets; there is no per-note or per-user ACL.
+See `/llm.txt` for curl examples, limits, and error responses. Configure proxy
+rate limits and storage quotas for trusted writers. Cancelling an edit leaves
+its uploaded assets stored; asset deletion is not currently exposed.
+
 ### TUI navigation and actions
 
 Press `:` to open the action picker, type to filter, use Up/Down to select, and

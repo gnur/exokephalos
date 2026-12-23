@@ -1,6 +1,5 @@
-import DOMPurify from 'dompurify';
-import { marked } from 'marked';
 import React, { useEffect, useMemo, useState } from 'react';
+import { MarkdownPreview, uploadImage } from './assets';
 import {
   ArrowLeft,
   Check,
@@ -257,6 +256,7 @@ export function WorkspaceExperience({
       <main className="legacy-content">
         {editing ? (
           <EditorPane
+            accessToken={accessToken}
             editingId={editingId}
             title={createTitle}
             draft={draft}
@@ -279,6 +279,7 @@ export function WorkspaceExperience({
           />
         ) : pane === 'detail' ? (
           <DetailPane
+            accessToken={accessToken}
             note={selected}
             titleField={view?.title_field}
             onBack={() => setPane('items')}
@@ -403,7 +404,8 @@ function TagsPane({ tags, selected, onToggle, onClear, onDone }: {
   return <section className="tags-pane"><div className="tag-list">{tags.map(([tag, count]) => <button key={tag} className={selected.includes(tag) ? 'tag-row active' : 'tag-row'} onClick={() => onToggle(tag)}><span>{tag}</span><strong>{count}</strong></button>)}{!tags.length ? <div className="empty-state">No tags in this result set.</div> : null}</div><div className="tag-actions"><button className="button" disabled={!selected.length} onClick={onClear}>Clear</button><button className="button primary" onClick={onDone}>View results</button></div></section>;
 }
 
-function DetailPane({ note, titleField, onBack, onEdit, onDelete }: {
+function DetailPane({ note, titleField, accessToken, onBack, onEdit, onDelete }: {
+  accessToken: string;
   note?: WorkspaceNote;
   titleField?: string;
   onBack: () => void;
@@ -411,20 +413,20 @@ function DetailPane({ note, titleField, onBack, onEdit, onDelete }: {
   onDelete: () => void;
 }) {
   if (!note) return <div className="empty-state">No item selected.</div>;
-  const html = DOMPurify.sanitize(marked.parse(note.renderedBody || '', { async: false }) as string);
   return (
     <article className="detail-pane note-preview">
       <div className="detail-toolbar"><button className="button back-button" onClick={onBack}><ArrowLeft /> Items</button><div><button className="button" onClick={onEdit}>Edit</button><button className="icon-button danger" onClick={onDelete} aria-label="Delete"><Trash2 /></button></div></div>
       <div className="detail-heading"><div><p className="legacy-eyebrow">{note.id}</p><h2>{noteTitle(note, titleField)}</h2><p>{note.path}</p></div></div>
       {note.conflict ? <div className="conflict-callout"><CircleAlert /><span>This item has {note.conflict.concurrent_revisions.length} concurrent revision(s). Saving joins all current heads.</span></div> : null}
       <dl className="frontmatter-grid">{Object.entries(note.frontmatter).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{displayFrontmatter(value)}</dd></div>)}</dl>
-      <div className="markdown-body markdown-preview" dangerouslySetInnerHTML={{ __html: html }} />
+      <MarkdownPreview markdown={note.renderedBody || ''} accessToken={accessToken} />
       <details className="history-panel"><summary>Revision history ({note.history.length})</summary>{note.history.slice().reverse().map((revision) => <div key={revision.id}><code>{short(revision.id)}</code><span>{localTimestamp(revision.physicalMs)} · {short(revision.author)}{revision.deleted ? ' · deleted' : ''}</span></div>)}</details>
     </article>
   );
 }
 
-function EditorPane({ editingId, title, draft, busy, error, onTitle, onDraft, onCancel, onSave }: {
+function EditorPane({ editingId, title, draft, busy, error, accessToken, onTitle, onDraft, onCancel, onSave }: {
+  accessToken: string;
   editingId?: string;
   title: string;
   draft: string;
@@ -435,7 +437,30 @@ function EditorPane({ editingId, title, draft, busy, error, onTitle, onDraft, on
   onCancel: () => void;
   onSave: () => void;
 }) {
-  return <section className="single-pane editor"><div className="detail-heading"><div><p className="legacy-eyebrow">{editingId ? `Edit ${editingId}` : 'Create item'}</p><h2>Markdown editor</h2></div><button className="icon-button" onClick={onCancel} aria-label="Close editor"><X /></button></div>{error ? <p className="error-message">{error}</p> : null}{!editingId ? <label>Title<input autoFocus value={title} onChange={(event) => onTitle(event.target.value)} /></label> : null}<label>Frontmatter and Markdown<textarea className="raw-editor" value={draft} onChange={(event) => onDraft(event.target.value)} spellCheck="true" /></label><div className="button-row"><button className="button" onClick={onCancel}>Cancel</button><button className="button primary" disabled={busy || (!editingId && !title.trim())} onClick={onSave}>{busy ? <RefreshCw className="spin" /> : <Check />} Save note</button></div></section>;
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+  async function attach(file?: File) {
+    if (!file) return;
+    setUploading(true);
+    setUploadError('');
+    try {
+      const markdown = await uploadImage(file, accessToken);
+      onDraft(`${draft.trimEnd()}\n\n${markdown}\n`);
+    } catch (cause) {
+      setUploadError(errorMessage(cause));
+    } finally {
+      setUploading(false);
+    }
+  }
+  return <section className="single-pane editor">
+    <div className="detail-heading"><div><p className="legacy-eyebrow">{editingId ? `Edit ${editingId}` : 'Create item'}</p><h2>Markdown editor</h2></div><button className="icon-button" disabled={uploading} onClick={onCancel} aria-label="Close editor"><X /></button></div>
+    {error || uploadError ? <p className="error-message" role="alert">{error || uploadError}</p> : null}
+    {!editingId ? <label>Title<input autoFocus value={title} onChange={(event) => onTitle(event.target.value)} /></label> : null}
+    <label>Frontmatter and Markdown<textarea className="raw-editor" disabled={uploading} value={draft} onChange={(event) => onDraft(event.target.value)} spellCheck="true" /></label>
+    <label className="image-upload">{uploading ? 'Uploading image…' : 'Upload image'}<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" disabled={busy || uploading} onChange={(event) => { void attach(event.target.files?.[0]); event.target.value = ''; }} /></label>
+    <p className="image-upload-help">PNG, JPEG, GIF, or WebP, up to 10 MiB. Requires a connection. Images are stored privately as PNG (first frame only).</p>
+    <div className="button-row"><button className="button" disabled={uploading} onClick={onCancel}>Cancel</button><button className="button primary" disabled={busy || uploading || (!editingId && !title.trim())} onClick={onSave}>{busy ? <RefreshCw className="spin" /> : <Check />} Save note</button></div>
+  </section>;
 }
 
 function SettingsPane({ report, accessToken, busy, onRefresh, onRestore, onWipe }: {

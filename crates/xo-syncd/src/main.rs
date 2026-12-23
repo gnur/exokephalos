@@ -1,4 +1,5 @@
 mod api_keys;
+mod assets;
 mod auth;
 mod central;
 mod config;

@@ -173,9 +173,14 @@ stopped. Do not run two native processes against one client state directory.
 Press `:` to open the action picker, type to filter, use Up/Down to select, and
 press Enter to run the highlighted action. Useful defaults include:
 
-- `g` — choose a view.
+- `g` — choose a view (in Preview, `gg` is the top-of-preview motion).
 - Tab / Shift-Tab — cycle subviews.
 - `h` / `l` or Left / Right — move between Tags, Notes, and Preview.
+- In the focused Preview pane, `j` / `k` and Up / Down scroll; `gg` and `G`
+  jump to the beginning and end, and Ctrl-U / Ctrl-D scroll by half a page.
+- Standalone local Markdown image links under the projection render with the
+  Kitty graphics protocol in detected Kitty-compatible terminals. Remote image
+  URLs remain Markdown text; image files are never fetched over the network.
 - `/` — search titles.
 - `c`, `e`, `d`, `u` — create, edit, delete, and restore.
 - `p` — show connected clients.

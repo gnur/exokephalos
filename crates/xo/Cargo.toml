@@ -17,6 +17,7 @@ futures-lite.workspace = true
 futures-util.workspace = true
 fs2.workspace = true
 hostname.workspace = true
+image.workspace = true
 rand.workspace = true
 ratatui.workspace = true
 reqwest.workspace = true

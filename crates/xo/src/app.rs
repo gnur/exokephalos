@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -46,6 +50,16 @@ pub enum Mode {
     Sync,
 }
 
+struct PreviewImage {
+    start_row: usize,
+    id: u32,
+    columns: u16,
+    rows: u16,
+    pixel_width: u32,
+    pixel_height: u32,
+    base64_png: String,
+}
+
 pub struct App {
     pub workspace_id: String,
     pub behavior: WorkspaceBehavior,
@@ -84,6 +98,19 @@ pub struct App {
     pub goto_index: usize,
     pub message: String,
     pub decrypted_preview: Option<Zeroizing<String>>,
+    pub projection_root: Option<PathBuf>,
+    pub kitty_graphics: bool,
+    pub preview_g_pending: Option<Instant>,
+    pub(crate) preview_scroll: usize,
+    pub(crate) preview_max_scroll: usize,
+    pub(crate) preview_viewport_height: usize,
+    preview_image_cache_key: Option<(NoteId, String, [u8; 32], u16)>,
+    preview_note_id: Option<NoteId>,
+    preview_markdown: String,
+    preview_images: Vec<PreviewImage>,
+    preview_inner: Rect,
+    active_kitty_ids: Vec<u32>,
+    loaded_kitty_ids: BTreeSet<u32>,
     sort_descending: bool,
 }
 
@@ -133,8 +160,250 @@ impl App {
             goto_index: 0,
             message: String::new(),
             decrypted_preview: None,
+            projection_root: None,
+            kitty_graphics: false,
+            preview_g_pending: None,
+            preview_scroll: 0,
+            preview_max_scroll: 0,
+            preview_viewport_height: 1,
+            preview_image_cache_key: None,
+            preview_note_id: None,
+            preview_markdown: String::new(),
+            preview_images: vec![],
+            preview_inner: Rect::default(),
+            active_kitty_ids: vec![],
+            loaded_kitty_ids: BTreeSet::new(),
             sort_descending: false,
         }
+    }
+
+    pub fn scroll_preview_by(&mut self, amount: isize) {
+        self.preview_scroll = if amount.is_negative() {
+            self.preview_scroll.saturating_sub(amount.unsigned_abs())
+        } else {
+            self.preview_scroll
+                .saturating_add(amount.unsigned_abs())
+                .min(self.preview_max_scroll)
+        };
+    }
+
+    pub fn scroll_preview_to_top(&mut self) {
+        self.preview_scroll = 0;
+    }
+
+    pub fn scroll_preview_to_bottom(&mut self) {
+        self.preview_scroll = self.preview_max_scroll;
+    }
+
+    pub fn invalidate_preview_cache(&mut self) {
+        self.preview_image_cache_key = None;
+        self.preview_images.clear();
+        self.preview_markdown.clear();
+    }
+
+    fn prepare_preview_markdown(&mut self, source: &str, width: u16) -> String {
+        let Some((note_id, note_path)) = self
+            .selected_note()
+            .map(|note| (note.id.clone(), note.path.clone()))
+        else {
+            source.clone_into(&mut self.preview_markdown);
+            self.preview_images.clear();
+            self.preview_image_cache_key = None;
+            self.preview_note_id = None;
+            self.scroll_preview_to_top();
+            return source.to_owned();
+        };
+        if self
+            .preview_note_id
+            .as_ref()
+            .is_some_and(|previous| previous != &note_id)
+        {
+            self.scroll_preview_to_top();
+        }
+        self.preview_note_id = Some(note_id.clone());
+        let key = (
+            note_id,
+            note_path.clone(),
+            *blake3::hash(source.as_bytes()).as_bytes(),
+            width,
+        );
+        if self.preview_image_cache_key.as_ref() == Some(&key) {
+            return self.preview_markdown.clone();
+        }
+        self.preview_images.clear();
+        let mut lines = Vec::new();
+        for line in source.split('\n') {
+            let Some((alt, image_reference)) = markdown_image_parts(line)
+                .and_then(|(alt, value)| {
+                    self.resolve_preview_image(&note_path, value)
+                        .map(|path| (alt.to_owned(), path))
+                })
+                .filter(|(_, path)| path.is_file())
+                .filter(|_| self.kitty_graphics)
+            else {
+                lines.push(line.to_owned());
+                continue;
+            };
+            let Ok(reader) = image::ImageReader::open(&image_reference) else {
+                lines.push(line.to_owned());
+                continue;
+            };
+            let Ok(mut image) = reader.decode() else {
+                lines.push(line.to_owned());
+                continue;
+            };
+            let columns = width.saturating_sub(1).clamp(1, 72);
+            let rows = (u64::from(image.height()) * u64::from(columns))
+                .div_ceil(2 * u64::from(image.width()))
+                .clamp(1, 10);
+            let rows = u16::try_from(rows).unwrap_or(10);
+            image = image.thumbnail(u32::from(columns) * 10, u32::from(rows) * 20);
+            let pixel_width = image.width();
+            let pixel_height = image.height();
+            let mut png = Cursor::new(Vec::new());
+            if image.write_to(&mut png, image::ImageFormat::Png).is_err() {
+                lines.push(line.to_owned());
+                continue;
+            }
+            let base64_png = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+            let start_row = visual_line_count(&lines, width);
+            let image_rows = usize::from(rows);
+            self.preview_images.push(PreviewImage {
+                start_row,
+                id: next_kitty_image_id(),
+                columns,
+                rows,
+                pixel_width,
+                pixel_height,
+                base64_png,
+            });
+            lines.push(format!("[Image: {alt}]"));
+            lines.extend(std::iter::repeat_n(
+                String::new(),
+                image_rows.saturating_sub(1),
+            ));
+        }
+        self.preview_markdown = lines.join("\n");
+        self.preview_image_cache_key = Some(key);
+        self.preview_markdown.clone()
+    }
+
+    fn resolve_preview_image(&self, note_path: &str, destination: &str) -> Option<PathBuf> {
+        let root = self.projection_root.as_ref()?.canonicalize().ok()?;
+        let destination = destination.trim().trim_matches(['<', '>']);
+        if destination.is_empty() || destination.contains("://") || destination.starts_with("data:")
+        {
+            return None;
+        }
+        let requested = Path::new(destination);
+        if requested.is_absolute() {
+            return None;
+        }
+        let relative = if destination.starts_with("assets/") {
+            requested.to_path_buf()
+        } else {
+            Path::new(note_path)
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(requested)
+        };
+        let resolved = root.join(relative).canonicalize().ok()?;
+        resolved.starts_with(root).then_some(resolved)
+    }
+
+    pub fn render_kitty_images(&mut self, output: &mut impl Write) -> std::io::Result<()> {
+        if !self.kitty_graphics {
+            for id in &self.loaded_kitty_ids {
+                write!(output, "\x1b_Ga=d,d=i,i={id},q=2\x1b\\")?;
+            }
+            self.loaded_kitty_ids.clear();
+            self.active_kitty_ids.clear();
+            return output.flush();
+        }
+
+        let cached_ids = self
+            .preview_images
+            .iter()
+            .map(|image| image.id)
+            .collect::<BTreeSet<_>>();
+        for id in self
+            .loaded_kitty_ids
+            .difference(&cached_ids)
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            write!(output, "\x1b_Ga=d,d=i,i={id},q=2\x1b\\")?;
+        }
+        self.loaded_kitty_ids.retain(|id| cached_ids.contains(id));
+
+        let visible_ids = self
+            .preview_images
+            .iter()
+            .filter(|image| {
+                let top = image.start_row as i128 - self.preview_scroll as i128;
+                let visible_top = top.max(0);
+                let cut_top = (-top).max(0).min(i128::from(image.rows));
+                i128::from(image.rows)
+                    .saturating_sub(cut_top)
+                    .min(i128::from(self.preview_inner.height) - visible_top)
+                    > 0
+            })
+            .map(|image| image.id)
+            .collect::<BTreeSet<_>>();
+        for id in std::mem::take(&mut self.active_kitty_ids) {
+            if visible_ids.contains(&id) && self.loaded_kitty_ids.contains(&id) {
+                self.active_kitty_ids.push(id);
+            } else if self.loaded_kitty_ids.contains(&id) {
+                write!(output, "\x1b_Ga=d,d=p,i={id},p={id},q=2\x1b\\")?;
+            }
+        }
+
+        if !visible_ids.is_empty() {
+            output.write_all(b"\x1b[s")?;
+        }
+        let viewport_top = usize::from(self.preview_inner.y);
+        for image in &self.preview_images {
+            if !visible_ids.contains(&image.id) {
+                continue;
+            }
+            if !self.loaded_kitty_ids.contains(&image.id) {
+                write_kitty_png(output, image)?;
+                self.loaded_kitty_ids.insert(image.id);
+            }
+            let top = image.start_row as i128 - self.preview_scroll as i128;
+            let row_count = i128::from(image.rows);
+            let cut_top = (-top).max(0).min(row_count);
+            let visible_top = top.max(0);
+            let visible_rows = (row_count - cut_top)
+                .min(i128::from(self.preview_inner.height) - visible_top)
+                .max(0);
+            if visible_rows == 0 {
+                continue;
+            }
+            let row = viewport_top + usize::try_from(visible_top).unwrap_or_default();
+            let column = usize::from(self.preview_inner.x);
+            write!(output, "\x1b[{};{}H", row + 1, column + 1)?;
+            let source_y = u64::from(image.pixel_height)
+                * u64::try_from(cut_top).unwrap_or_default()
+                / u64::from(image.rows);
+            let source_height = u64::from(image.pixel_height)
+                * u64::try_from(visible_rows).unwrap_or_default()
+                / u64::from(image.rows);
+            write_kitty_placement(
+                output,
+                image,
+                u32::try_from(source_y).unwrap_or_default(),
+                u32::try_from(source_height).unwrap_or(image.pixel_height),
+                u16::try_from(visible_rows).unwrap_or(image.rows),
+            )?;
+            if !self.active_kitty_ids.contains(&image.id) {
+                self.active_kitty_ids.push(image.id);
+            }
+        }
+        if !visible_ids.is_empty() {
+            output.write_all(b"\x1b[u")?;
+        }
+        output.flush()
     }
 
     pub fn active_sort_field(&self) -> &str {
@@ -900,8 +1169,101 @@ fn highlighted_markdown(source: &str) -> Text<'static> {
     Text::from(lines)
 }
 
+fn markdown_image_parts(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let (alt, destination) = line.strip_prefix("![")?.split_once("](")?;
+    let destination = destination.strip_suffix(')')?;
+    (!destination.is_empty() && !destination.contains(')')).then_some((alt, destination))
+}
+
+fn visual_line_count(lines: &[String], width: u16) -> usize {
+    let width = usize::from(width.max(1));
+    lines
+        .iter()
+        .map(|line| {
+            let mut rows = 1;
+            let mut current_width = 0;
+            for word in line.split_whitespace() {
+                let word_width = Line::from(word).width();
+                if word_width > width {
+                    if current_width > 0 {
+                        rows += 1;
+                    }
+                    rows += word_width.saturating_sub(1) / width;
+                    current_width = match word_width % width {
+                        0 => width,
+                        remainder => remainder,
+                    };
+                } else if current_width == 0 {
+                    current_width = word_width;
+                } else if current_width + 1 + word_width <= width {
+                    current_width += 1 + word_width;
+                } else {
+                    rows += 1;
+                    current_width = word_width;
+                }
+            }
+            rows
+        })
+        .sum()
+}
+
+static NEXT_KITTY_IMAGE_ID: AtomicU32 = AtomicU32::new(1);
+
+fn next_kitty_image_id() -> u32 {
+    ((std::process::id() & 0x000f_ffff) << 12)
+        | (NEXT_KITTY_IMAGE_ID.fetch_add(1, Ordering::Relaxed) & 0x0000_0fff)
+}
+
+fn write_kitty_png(output: &mut impl Write, image: &PreviewImage) -> std::io::Result<()> {
+    const CHUNK_SIZE: usize = 4096;
+    let chunks = image.base64_png.as_bytes().chunks(CHUNK_SIZE);
+    let chunk_count = chunks.len();
+    for (index, chunk) in chunks.enumerate() {
+        let more = usize::from(index + 1 < chunk_count);
+        if index == 0 {
+            write!(output, "\x1b_Ga=t,f=100,t=d,i={},q=2,m={more};", image.id)?;
+        } else {
+            write!(output, "\x1b_Gm={more};")?;
+        }
+        output.write_all(chunk)?;
+        output.write_all(b"\x1b\\")?;
+    }
+    Ok(())
+}
+
+fn write_kitty_placement(
+    output: &mut impl Write,
+    image: &PreviewImage,
+    source_y: u32,
+    source_height: u32,
+    visible_rows: u16,
+) -> std::io::Result<()> {
+    write!(
+        output,
+        "\x1b_Ga=p,i={},p={},x=0,y={source_y},w={},h={source_height},c={},r={visible_rows},C=1,q=2;\x1b\\",
+        image.id, image.id, image.pixel_width, image.columns
+    )
+}
+
+pub fn kitty_graphics_available() -> bool {
+    let term = std::env::var("TERM").unwrap_or_default();
+    let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    term.contains("kitty")
+        || term.contains("wezterm")
+        || term.contains("ghostty")
+        || matches!(
+            program.as_str(),
+            "WezTerm" | "WezTerm-mux" | "ghostty" | "iTerm.app" | "WarpTerminal" | "Konsole"
+        )
+        || ["KITTY_WINDOW_ID", "WEZTERM_PANE", "GHOSTTY_RESOURCES_DIR"]
+            .iter()
+            .any(|variable| std::env::var_os(variable).is_some())
+}
+
 #[allow(clippy::too_many_lines)]
-pub fn render(frame: &mut Frame<'_>, app: &App) {
+pub fn render(frame: &mut Frame<'_>, app: &mut App) {
+    app.preview_inner = Rect::default();
     let has_input = matches!(
         app.mode,
         Mode::Search
@@ -995,6 +1357,9 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             key("quit")
         )
     };
+    if app.pane == Pane::Preview && app.mode == Mode::Normal {
+        footer.push_str(" · [j/k] scroll · [gg/G] top/end · [Ctrl-u/d] page");
+    }
     if app.message.starts_with("Notice:") {
         footer.clone_from(&app.message);
     } else if !app.message.is_empty() {
@@ -1310,6 +1675,18 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         panes[notes_pane],
         &mut list_state,
     );
+    let right_block = Block::default()
+        .title("Preview")
+        .borders(Borders::ALL)
+        .border_style(if app.pane == Pane::Preview {
+            selected
+        } else {
+            Style::default()
+        });
+    let preview_inner = right_block.inner(panes[preview_pane]);
+    if !matches!(app.mode, Mode::Conflicts | Mode::Sync) {
+        app.preview_inner = preview_inner;
+    }
     let (right_title, right_text) = match app.mode {
         Mode::Conflicts => (
             "Conflict history",
@@ -1392,21 +1769,29 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
                     || app.preview(None).unwrap_or_else(|error| format!("{error}")),
                     |value| value.as_str().to_owned(),
                 );
-                highlighted_markdown(&raw)
+                let markdown = app.prepare_preview_markdown(&raw, preview_inner.width);
+                highlighted_markdown(&markdown)
             },
         ),
     };
+    let right_block = right_block.title(right_title);
+    let paragraph = Paragraph::new(right_text).wrap(Wrap { trim: false });
+    let total_rows = visual_line_count(
+        &app.preview_markdown
+            .split('\n')
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+        preview_inner.width,
+    );
+    app.preview_viewport_height = usize::from(preview_inner.height.max(1));
+    app.preview_max_scroll = total_rows
+        .saturating_sub(app.preview_viewport_height)
+        .min(usize::from(u16::MAX));
+    app.preview_scroll = app.preview_scroll.min(app.preview_max_scroll);
     frame.render_widget(
-        Paragraph::new(right_text).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(right_title)
-                .borders(Borders::ALL)
-                .border_style(if app.pane == Pane::Preview {
-                    selected
-                } else {
-                    Style::default()
-                }),
-        ),
+        paragraph
+            .scroll((u16::try_from(app.preview_scroll).unwrap_or(u16::MAX), 0))
+            .block(right_block),
         panes[preview_pane],
     );
 }
@@ -1524,6 +1909,138 @@ mod tests {
     }
 
     #[test]
+    fn preview_scroll_motions_clamp_to_the_rendered_content() {
+        let mut app = fixture();
+        app.preview_max_scroll = 8;
+        app.scroll_preview_by(3);
+        app.scroll_preview_by(-1);
+        assert_eq!(app.preview_scroll, 2);
+        app.scroll_preview_by(-20);
+        assert_eq!(app.preview_scroll, 0);
+        app.scroll_preview_to_bottom();
+        assert_eq!(app.preview_scroll, 8);
+        app.scroll_preview_by(1);
+        assert_eq!(app.preview_scroll, 8);
+    }
+
+    #[test]
+    fn selecting_another_note_resets_preview_scroll() {
+        let mut app = fixture();
+        app.notes.push(Note {
+            id: NoteId::new("note002"),
+            frontmatter: Frontmatter::from([(
+                "title".into(),
+                FrontmatterValue::String("Second".into()),
+            )]),
+            body: "Second note".into(),
+            path: "second.md".into(),
+        });
+        app.prepare_preview_markdown("First note", 40);
+        app.preview_scroll = 5;
+        app.selected = 1;
+        app.prepare_preview_markdown("Second note", 40);
+        assert_eq!(app.preview_scroll, 0);
+    }
+
+    #[test]
+    fn wrapped_line_count_accounts_for_word_boundaries() {
+        let lines = vec!["123456 123456 123456".to_owned()];
+        assert_eq!(visual_line_count(&lines, 10), 3);
+        assert_eq!(visual_line_count(&[String::new()], 10), 1);
+    }
+
+    #[test]
+    fn local_markdown_images_are_resolved_from_the_projection() {
+        let projection = tempfile::tempdir().unwrap();
+        let asset_dir = projection.path().join("assets");
+        std::fs::create_dir_all(&asset_dir).unwrap();
+        image::RgbImage::new(32, 24)
+            .save(asset_dir.join("sample.png"))
+            .unwrap();
+
+        let mut app = fixture();
+        app.projection_root = Some(projection.path().to_path_buf());
+        app.kitty_graphics = true;
+        let markdown = app.prepare_preview_markdown("![sample](assets/sample.png)", 32);
+        assert!(markdown.contains("[Image: sample]"));
+        assert_eq!(app.preview_images.len(), 1);
+        assert!(!app.preview_images[0].base64_png.is_empty());
+    }
+
+    #[test]
+    fn preview_image_paths_cannot_escape_the_projection() {
+        let projection = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        image::RgbImage::new(8, 8)
+            .save(outside.path().join("outside.png"))
+            .unwrap();
+        let mut app = fixture();
+        app.projection_root = Some(projection.path().to_path_buf());
+        app.kitty_graphics = true;
+        let markdown = app.prepare_preview_markdown("![outside](../outside.png)", 32);
+        assert_eq!(markdown, "![outside](../outside.png)");
+        assert!(app.preview_images.is_empty());
+    }
+
+    #[test]
+    fn kitty_images_are_sent_in_chunked_graphics_sequences() {
+        let image = PreviewImage {
+            start_row: 0,
+            id: 123,
+            columns: 20,
+            rows: 4,
+            pixel_width: 200,
+            pixel_height: 80,
+            base64_png: "A".repeat(5000),
+        };
+        let mut output = Vec::new();
+        write_kitty_png(&mut output, &image).unwrap();
+        write_kitty_placement(&mut output, &image, 0, image.pixel_height, image.rows).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.starts_with("\x1b_Ga=t,f=100,t=d,i=123,q=2,m=1;"));
+        assert!(output.contains("\x1b_Gm=0;"));
+        assert!(output.contains("\x1b_Ga=p,i=123,p=123,x=0,y=0,w=200,h=80,c=20,r=4,C=1,q=2;"));
+        assert!(output.ends_with("\x1b\\"));
+    }
+
+    #[test]
+    fn kitty_images_are_cached_and_hidden_placements_are_removed() {
+        let mut app = fixture();
+        app.kitty_graphics = true;
+        app.preview_inner = Rect::new(4, 2, 24, 8);
+        app.preview_scroll = 2;
+        app.preview_images.push(PreviewImage {
+            start_row: 1,
+            id: 321,
+            columns: 20,
+            rows: 4,
+            pixel_width: 200,
+            pixel_height: 80,
+            base64_png: "QUJD".into(),
+        });
+
+        let mut first_frame = Vec::new();
+        app.render_kitty_images(&mut first_frame).unwrap();
+        let first_frame = String::from_utf8(first_frame).unwrap();
+        assert!(first_frame.contains("a=t,f=100"));
+        assert!(first_frame.contains("a=p,i=321,p=321"));
+        assert!(first_frame.contains("y=20,w=200,h=60,c=20,r=3"));
+
+        let mut second_frame = Vec::new();
+        app.render_kitty_images(&mut second_frame).unwrap();
+        let second_frame = String::from_utf8(second_frame).unwrap();
+        assert!(!second_frame.contains("a=t,f=100"));
+        assert!(second_frame.contains("a=p,i=321,p=321"));
+
+        app.preview_inner.height = 0;
+        let mut hidden_frame = Vec::new();
+        app.render_kitty_images(&mut hidden_frame).unwrap();
+        let hidden_frame = String::from_utf8(hidden_frame).unwrap();
+        assert!(hidden_frame.contains("a=d,d=p,i=321,p=321"));
+        assert!(!hidden_frame.contains("a=p,i=321,p=321"));
+    }
+
+    #[test]
     fn multi_selection_tag_picker_updates_every_selected_note() {
         let mut app = fixture();
         app.notes.push(Note {
@@ -1566,7 +2083,7 @@ mod tests {
         time::OffsetDateTime::parse(finished, &time::format_description::well_known::Rfc3339)
             .unwrap();
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -1596,7 +2113,7 @@ mod tests {
     fn selection_boxes_are_hidden_without_selection() {
         let mut app = fixture();
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -1606,7 +2123,7 @@ mod tests {
             .collect::<String>();
         assert!(!screen.contains("[ ]"));
         app.toggle_selected_note();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -1634,7 +2151,7 @@ mod tests {
         let mut app = fixture();
         app.message = "Notice: plugin action failed: token unavailable".into();
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -1679,7 +2196,7 @@ mod tests {
         app.client_id = "test-client".to_owned();
         app.mode = Mode::Clients;
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -1717,7 +2234,7 @@ mod tests {
         );
         app.action_query = "edit_".into();
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -1776,7 +2293,7 @@ mod tests {
         newer.id = NoteId::new("note003");
         app.notes.push(newer);
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -1891,7 +2408,7 @@ mod tests {
         app.mode = Mode::Search;
         app.search = "first".into();
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let search_screen = terminal
             .backend()
             .buffer()
@@ -1903,7 +2420,7 @@ mod tests {
         assert!(search_screen.contains("/first"));
 
         app.mode = Mode::Goto;
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let view_screen = terminal
             .backend()
             .buffer()
@@ -1916,7 +2433,7 @@ mod tests {
 
         app.mode = Mode::CreateTitle;
         app.create_title = "A new thought".into();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let create_screen = terminal
             .backend()
             .buffer()
@@ -1928,7 +2445,7 @@ mod tests {
         assert!(create_screen.contains("Title: A new thought"));
 
         app.mode = Mode::CreateEncryptedTitle;
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let encrypted_screen = terminal
             .backend()
             .buffer()
@@ -2078,7 +2595,7 @@ mod tests {
         assert!(app.selected_notes.is_empty());
 
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -2090,7 +2607,7 @@ mod tests {
 
         app.toggle_tags_visible();
         assert_eq!(app.pane, Pane::Notes);
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()

@@ -34,6 +34,7 @@ http-body-util = "0.1.4"
 hyper = { version = "1.11.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 hostname = "0.4.2"
+image = { version = "=0.25.6", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jsonwebtoken = "9.3.1"
 notify = "=8.2.0"
 quick_html2md = { version = "0.2.1", features = ["url"] }

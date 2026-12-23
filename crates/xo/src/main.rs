@@ -461,6 +461,7 @@ async fn run_tui(
     keys_path: &std::path::Path,
     client_id: xo_core::ClientId,
 ) -> Result<()> {
+    let projection_root = projection.clone();
     let access_token = xo::oauth::access_token(server, &home_dir()?).await?;
     let mut session = WorkspaceSession::open_central_with_plugins(
         state_dir,
@@ -475,6 +476,8 @@ async fn run_tui(
     let behavior = session.behavior().await?;
     let snapshot = session.snapshot().await?;
     let mut app = App::new(behavior, snapshot.notes.clone());
+    app.projection_root = Some(projection_root);
+    app.kitty_graphics = app::kitty_graphics_available();
     app.workspace_id = session.workspace_id();
     let (keymap, keys_source) = xo::keymap::KeyMap::load_or_create(keys_path)?;
     app.keymap = keymap;
@@ -492,13 +495,19 @@ async fn run_tui(
         keys_source,
     )
     .await;
-    disable_raw_mode()?;
-    execute!(
+    app.kitty_graphics = false;
+    let image_cleanup = app.render_kitty_images(&mut stdout());
+    let raw_mode_cleanup = disable_raw_mode();
+    let screen_cleanup = execute!(
         terminal.backend_mut(),
         DisableBracketedPaste,
         LeaveAlternateScreen
-    )?;
-    terminal.show_cursor()?;
+    );
+    let cursor_cleanup = terminal.show_cursor();
+    image_cleanup?;
+    raw_mode_cleanup?;
+    screen_cleanup?;
+    cursor_cleanup?;
     println!("Finalizing workspace state and shutting down synchronization...");
     io::stdout().flush()?;
     session.shutdown().await?;
@@ -512,6 +521,7 @@ async fn hydrate(
 ) -> Result<()> {
     let selected_note = app.selected_note().map(|note| note.id.clone());
     app.notes = snapshot.notes;
+    app.invalidate_preview_cache();
     app.conflicts = snapshot
         .resolved
         .iter()
@@ -576,6 +586,7 @@ async fn event_loop(
     keymap_reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         terminal.draw(|frame| render(frame, app))?;
+        app.render_kitty_images(&mut stdout())?;
         let event = tokio::select! {
             terminal_event = terminal_events.next() => terminal_event
                 .context("terminal event stream ended")?
@@ -630,6 +641,9 @@ async fn event_loop(
             _ => continue,
         };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if handle_preview_motion(app, key) {
             continue;
         }
         match app.mode {
@@ -1002,6 +1016,65 @@ async fn event_loop(
         }
     }
     Ok(())
+}
+
+fn handle_preview_motion(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
+    if app.mode != Mode::Normal || app.pane != app::Pane::Preview {
+        app.preview_g_pending = None;
+        return false;
+    }
+    let no_modifiers = key.modifiers.is_empty();
+    match key.code {
+        KeyCode::Char('g') if no_modifiers => {
+            let now = std::time::Instant::now();
+            if app.preview_g_pending.is_some_and(|pending| {
+                now.duration_since(pending) <= std::time::Duration::from_millis(700)
+            }) {
+                app.scroll_preview_to_top();
+                app.preview_g_pending = None;
+            } else {
+                app.preview_g_pending = Some(now);
+            }
+            true
+        }
+        KeyCode::Char('G')
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            app.preview_g_pending = None;
+            app.scroll_preview_to_bottom();
+            true
+        }
+        KeyCode::Char('j') | KeyCode::Down if no_modifiers => {
+            app.preview_g_pending = None;
+            app.scroll_preview_by(1);
+            true
+        }
+        KeyCode::Char('k') | KeyCode::Up if no_modifiers => {
+            app.preview_g_pending = None;
+            app.scroll_preview_by(-1);
+            true
+        }
+        KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
+            app.preview_g_pending = None;
+            app.scroll_preview_by(
+                isize::try_from(app.preview_viewport_height / 2).unwrap_or(isize::MAX),
+            );
+            true
+        }
+        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+            app.preview_g_pending = None;
+            app.scroll_preview_by(
+                -isize::try_from(app.preview_viewport_height / 2).unwrap_or(isize::MAX),
+            );
+            true
+        }
+        _ => {
+            app.preview_g_pending = None;
+            false
+        }
+    }
 }
 
 async fn execute_behavior_action(
@@ -1551,6 +1624,43 @@ mod cli_tests {
     fn no_subcommand_selects_the_tui_mode() {
         let cli = Cli::try_parse_from(["xo"]).unwrap();
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn preview_vim_motions_scroll_only_when_preview_is_focused() {
+        let mut app = App::new(xo_core::behavior::WorkspaceBehavior::default(), vec![]);
+        app.pane = app::Pane::Preview;
+        app.preview_scroll = 5;
+        app.preview_max_scroll = 20;
+
+        assert!(handle_preview_motion(
+            &mut app,
+            crossterm::event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)
+        ));
+        assert_eq!(app.preview_scroll, 6);
+        assert!(handle_preview_motion(
+            &mut app,
+            crossterm::event::KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)
+        ));
+        assert_eq!(app.preview_scroll, 20);
+        assert!(handle_preview_motion(
+            &mut app,
+            crossterm::event::KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)
+        ));
+        assert!(app.preview_g_pending.is_some());
+        assert!(handle_preview_motion(
+            &mut app,
+            crossterm::event::KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)
+        ));
+        assert_eq!(app.preview_scroll, 0);
+        assert!(app.preview_g_pending.is_none());
+
+        app.pane = app::Pane::Notes;
+        assert!(!handle_preview_motion(
+            &mut app,
+            crossterm::event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)
+        ));
+        assert_eq!(app.preview_scroll, 0);
     }
 
     #[test]

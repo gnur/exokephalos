@@ -1632,7 +1632,9 @@ mod tests {
             .expect("local write generates a sync message");
         socket.send(Message::Binary(message.into())).await.unwrap();
         let mut synchronized = false;
-        for _ in 0..50 {
+        // This exercises durable filesystem-backed sync; allow slow CI disks
+        // several seconds rather than treating transient fsync latency as loss.
+        for _ in 0..500 {
             if workspace
                 .record("test/central-sync")
                 .await

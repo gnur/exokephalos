@@ -146,6 +146,9 @@ manages notes and books as separate views:
 See [`example-config.scm`](example-config.scm) for subviews, compound predicates,
 sorting, and actions that move books through a reading workflow.
 
+See [`docs/recipe-grid.md`](docs/recipe-grid.md) for structured recipe tables
+that render in the web preview.
+
 ## Using xo
 
 ### Indexed pages

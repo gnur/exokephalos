@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body as HttpBody, Incoming};
@@ -25,6 +25,14 @@ use crate::central::CentralWorkspace;
 type Body = Full<Bytes>;
 const MAX_API_BODY_SIZE: usize = 1024 * 1024;
 static IMAGE_UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static RECIPE_GRID_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const MAX_RECIPE_GRID_REQUEST_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenderRecipeGridRequest {
+    source: String,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +75,10 @@ pub async fn serve(
     auth: Arc<Authenticator>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<()> {
+    let recipe_grid_cache = Arc::new(
+        crate::recipe_grid::RecipeGridCache::new(workspace.state_dir())
+            .context("initialize recipe-grid SVG cache")?,
+    );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sockets = Arc::new(StdMutex::new(JoinSet::new()));
     let mut connections = JoinSet::new();
@@ -78,6 +90,7 @@ pub async fn serve(
                 let workspace = Arc::clone(&workspace);
                 let sockets = Arc::clone(&sockets);
                 let auth = Arc::clone(&auth);
+                let recipe_grid_cache = Arc::clone(&recipe_grid_cache);
                 let mut connection_shutdown = shutdown_rx.clone();
                 let request_shutdown = connection_shutdown.clone();
                 connections.spawn(async move {
@@ -86,9 +99,10 @@ pub async fn serve(
                         let sockets = Arc::clone(&sockets);
                         let socket_shutdown = request_shutdown.clone();
                         let auth = Arc::clone(&auth);
+                        let recipe_grid_cache = Arc::clone(&recipe_grid_cache);
                         async move {
                             Ok::<_, Infallible>(
-                                handle(request, workspace, auth, sockets, socket_shutdown, peer).await,
+                                handle(request, workspace, auth, recipe_grid_cache, sockets, socket_shutdown, peer).await,
                             )
                         }
                     });
@@ -122,6 +136,7 @@ async fn handle(
     mut request: Request<Incoming>,
     workspace: Arc<CentralWorkspace>,
     auth: Arc<Authenticator>,
+    recipe_grid_cache: Arc<crate::recipe_grid::RecipeGridCache>,
     sockets: Arc<StdMutex<JoinSet<()>>>,
     socket_shutdown: watch::Receiver<bool>,
     peer: std::net::SocketAddr,
@@ -146,6 +161,12 @@ async fn handle(
             websocket_upgrade(&mut request, workspace, &sockets, socket_shutdown)
         }
         (&Method::GET, "/api/api-keys") => api_keys_list(&auth, &request).await,
+        (&Method::POST, "/api/recipe-grid/render") => {
+            if let Err(error) = authorize_request(&auth, &request, READ_PERMISSION).await {
+                return error;
+            }
+            render_recipe_grid(request, recipe_grid_cache).await
+        }
         (&Method::POST, "/api/assets") => {
             if let Err(error) = authorize_request(&auth, &request, WRITE_PERMISSION).await {
                 return error;
@@ -204,6 +225,62 @@ async fn handle(
         started.elapsed().as_millis(),
     );
     response
+}
+
+async fn render_recipe_grid(
+    request: Request<Incoming>,
+    cache: Arc<crate::recipe_grid::RecipeGridCache>,
+) -> Response<Body> {
+    if request
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_none_or(|value| !value.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content-type must be application/json",
+        );
+    }
+    let body = match read_body_with_limit(request.into_body(), MAX_RECIPE_GRID_REQUEST_BYTES).await
+    {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let request: RenderRecipeGridRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid recipe render request"),
+    };
+    if request.source.len() > 64 * 1024 {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "recipe source exceeds 64 KiB",
+        );
+    }
+    let Ok(permit) = RECIPE_GRID_SLOTS.try_acquire() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many recipe render requests; retry later",
+        );
+    };
+    let rendered = tokio::task::spawn_blocking(move || cache.render(&request.source)).await;
+    drop(permit);
+    match rendered {
+        Ok(Ok(svg)) => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "image/svg+xml; charset=utf-8")
+            .header("cache-control", "no-store")
+            .header("x-content-type-options", "nosniff")
+            .header(
+                "content-security-policy",
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            )
+            .body(Full::new(Bytes::from(svg)))
+            .expect("recipe-grid SVG response headers are valid"),
+        Ok(Err(error)) => json_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string()),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "recipe rendering failed"),
+    }
 }
 
 fn log_path(path: &str) -> &str {
@@ -1014,6 +1091,37 @@ mod tests {
             shutdown_rx,
         ));
         let client = reqwest::Client::new();
+        let recipe_source = "title: Test\nyield: 1 serving\nnodes:\n  - id: apple\n    name: Apple\n    qty: 1\n  - id: serve\n    op: Serve\n    inputs: [apple]\n";
+        let rendered = client
+            .post(format!("{base}/api/recipe-grid/render"))
+            .bearer_auth(&read)
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"source": recipe_source}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rendered.status(), StatusCode::OK);
+        assert!(
+            rendered.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("image/svg+xml")
+        );
+        assert_eq!(rendered.headers()["cache-control"], "no-store");
+        assert!(
+            String::from_utf8(rendered.bytes().await.unwrap().to_vec())
+                .unwrap()
+                .contains("Apple")
+        );
+        let forbidden = client
+            .post(format!("{base}/api/recipe-grid/render"))
+            .bearer_auth(&write)
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"source": recipe_source}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::UNAUTHORIZED);
         let mut png = Cursor::new(Vec::new());
         image::RgbImage::new(8, 8)
             .write_to(&mut png, image::ImageFormat::Png)

@@ -29,6 +29,7 @@ enum WorkspaceNotification {
 #[derive(Debug)]
 pub struct CentralWorkspace {
     workspace_id: String,
+    state_dir: std::path::PathBuf,
     replica: Arc<CentralReplica>,
     clock: Mutex<HlcClock>,
     mutation: Mutex<()>,
@@ -49,6 +50,7 @@ impl CentralWorkspace {
         let (notifications, _) = broadcast::channel(128);
         Ok(Arc::new(Self {
             workspace_id,
+            state_dir: state_dir.to_path_buf(),
             replica,
             clock: Mutex::new(HlcClock::new(actor)),
             mutation: Mutex::new(()),
@@ -60,6 +62,10 @@ impl CentralWorkspace {
     #[must_use]
     pub fn workspace_id(&self) -> &str {
         &self.workspace_id
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     #[cfg(test)]

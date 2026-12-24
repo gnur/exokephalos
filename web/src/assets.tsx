@@ -1,5 +1,5 @@
 import DOMPurify from 'dompurify';
-import { marked } from 'marked';
+import { Marked } from 'marked';
 import { useEffect, useRef } from 'react';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -28,8 +28,20 @@ export function MarkdownPreview({ markdown, accessToken }: { markdown: string; a
     let active = true;
     const controller = new AbortController();
     const objectUrls: string[] = [];
+    const recipeSources: string[] = [];
+    const marker = `recipe-grid-${crypto.randomUUID()}`;
+    const parser = new Marked();
+    parser.use({
+      renderer: {
+        code(token) {
+          if (token.lang?.trim() !== 'recipe-grid') return false;
+          const index = recipeSources.push(token.text) - 1;
+          return `<span class="${marker}-${index}">Recipe table</span>`;
+        },
+      },
+    });
     const document = new DOMParser().parseFromString(
-      DOMPurify.sanitize(marked.parse(markdown, { async: false }) as string), 'text/html',
+      DOMPurify.sanitize(parser.parse(markdown, { async: false }) as string), 'text/html',
     );
     const pending: { image: HTMLImageElement; url: string }[] = [];
     for (const image of document.querySelectorAll('img')) {
@@ -43,6 +55,76 @@ export function MarkdownPreview({ markdown, accessToken }: { markdown: string; a
       }
     }
     node.replaceChildren(...Array.from(document.body.childNodes));
+    recipeSources.forEach((source, index) => {
+      const mount = node.querySelector(`.${marker}-${index}`);
+      if (!mount) return;
+      const wrapper = document.createElement('section');
+      wrapper.className = 'recipe-grid-preview';
+      const sourceBlock = document.createElement('pre');
+      const codeBlock = document.createElement('code');
+      codeBlock.className = 'language-recipe-grid';
+      codeBlock.textContent = source;
+      sourceBlock.append(codeBlock);
+      wrapper.append(sourceBlock);
+      mount.replaceWith(wrapper);
+
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (accessToken) headers.authorization = `Bearer ${accessToken}`;
+      void fetch('/api/recipe-grid/render', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ source }),
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+        signal: controller.signal,
+      }).then(async (response) => {
+        if (!response.ok) {
+          let details = '';
+          if (response.headers.get('content-type')?.includes('application/json')) {
+            try {
+              details = (await response.json() as { error?: string }).error || '';
+            } catch {
+              details = '';
+            }
+          }
+          throw new Error(response.status === 401 || response.status === 403
+            ? 'Sign in with an account that can read this workspace to load the recipe table.'
+            : details || 'Recipe table unavailable. Reconnect to retry.');
+        }
+        if (!response.headers.get('content-type')?.startsWith('image/svg+xml')) throw new Error('Recipe table response was not an SVG.');
+        const objectUrl = URL.createObjectURL(await response.blob());
+        if (!active) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        objectUrls.push(objectUrl);
+        const image = document.createElement('img');
+        image.className = 'recipe-grid-image';
+        image.alt = 'Recipe table';
+        image.src = objectUrl;
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'recipe-grid-source-toggle';
+        toggle.textContent = 'Show recipe source';
+        let showingSource = false;
+        toggle.addEventListener('click', () => {
+          showingSource = !showingSource;
+          toggle.textContent = showingSource ? 'Show recipe table' : 'Show recipe source';
+          wrapper.replaceChildren(...(showingSource ? [sourceBlock, toggle] : [image, toggle]));
+        });
+        wrapper.replaceChildren(image, toggle);
+      }).catch((error: unknown) => {
+        if (!active || (error instanceof DOMException && error.name === 'AbortError')) return;
+        const message = document.createElement('p');
+        message.className = 'recipe-grid-error';
+        message.setAttribute('role', 'status');
+        message.textContent = error instanceof TypeError || !(error instanceof Error)
+          ? 'Recipe table unavailable. Reconnect to retry.'
+          : error.message;
+        wrapper.append(message);
+      });
+    });
     for (const { image, url } of pending) {
       const headers: Record<string, string> = {};
       if (accessToken) headers.authorization = `Bearer ${accessToken}`;

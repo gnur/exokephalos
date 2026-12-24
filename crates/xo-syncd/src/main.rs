@@ -5,6 +5,7 @@ mod central;
 mod config;
 mod llm;
 mod pwa;
+pub mod recipe_grid;
 mod server;
 
 use std::net::SocketAddr;

@@ -82,6 +82,53 @@ test('image upload errors leave the editor draft intact', async ({ page }) => {
   await expect(page.getByLabel('Frontmatter and Markdown')).toHaveValue(draft);
 });
 
+test('renders recipe-grid server SVGs and keeps readable offline source', async ({ page, context, request }) => {
+  const title = `Recipe ${Date.now()}`;
+  const recipe = `\`\`\`recipe-grid\ntitle: Lemon dressing\nyield: 2 servings\nprep:\n  - Set out a small bowl.\nnodes:\n  - id: oil\n    qty: 2\n    unit: tbsp\n    name: Olive oil\n  - id: lemon\n    qty: 1\n    unit: tbsp\n    name: Lemon juice\n  - id: whisk\n    op: Whisk together\n    inputs: [oil, lemon]\n  - id: finish\n    op: Taste and serve\n    inputs: [whisk]\n\`\`\``;
+  const recipeRequests: string[] = [];
+  page.on('request', (pending) => {
+    if (new URL(pending.url()).pathname === '/api/recipe-grid/render') recipeRequests.push(pending.postData() || '');
+  });
+  await connect(page, 'recipe-grid-preview');
+  await createNote(page, title, `Recipe intro.\n\n<pre><code class="language-recipe-grid">forged placeholder</code></pre>\n\n${recipe}\n\nRecipe outro.`);
+  await page.getByText(title, { exact: true }).click();
+  const preview = page.locator('.recipe-grid-preview');
+  const image = preview.locator('img');
+  await expect(image).toHaveAttribute('src', /^blob:/);
+  await expect(image).toHaveAttribute('alt', 'Recipe table');
+  await expect.poll(() => image.evaluate((element) => (element as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+  const noteId = new URL(page.url()).pathname.split('/').at(-1)!;
+  const saved = await request.get(`/api/items/${noteId}`);
+  expect(saved.ok()).toBeTruthy();
+  const savedBody = (await saved.json()).body.join('\n');
+  expect(savedBody).toContain(recipe);
+  expect(savedBody).toContain('forged placeholder');
+  expect(recipeRequests).toHaveLength(1);
+  await preview.getByRole('button', { name: 'Show recipe source' }).click();
+  await expect(preview.locator('pre')).toContainText('Lemon dressing');
+  await preview.getByRole('button', { name: 'Show recipe table' }).click();
+  await expect(preview.locator('img')).toBeVisible();
+
+  await context.setOffline(true);
+  await page.reload();
+  await expect(page.locator('.recipe-grid-preview pre')).toContainText('Lemon dressing');
+  await expect(page.locator('.recipe-grid-error')).toContainText('Recipe table unavailable');
+  await wipe(context);
+});
+
+test('invalid recipe-grid content falls back to its fenced source', async ({ page }) => {
+  const title = `Invalid recipe ${Date.now()}`;
+  await connect(page, 'invalid-recipe-grid');
+  await createNote(page, title, 'Before.\n\n```recipe-grid\ntitle: Missing nodes\nyield: 1 serving\nnodes: []\n```\n\nAfter.');
+  await page.getByText(title, { exact: true }).click();
+  const preview = page.locator('.recipe-grid-preview');
+  await expect(preview.locator('pre')).toContainText('Missing nodes');
+  await expect(preview.locator('.recipe-grid-error')).toContainText('nodes');
+  await expect(preview.locator('img')).toHaveCount(0);
+  await expect(page.locator('.markdown-preview')).toContainText('Before.');
+  await expect(page.locator('.markdown-preview')).toContainText('After.');
+});
+
 test('restores the durable Automerge replica before reconnecting', async ({ page, context }) => {
   const title = `Durable ${Date.now()}`;
   await connect(page, 'durable-browser');

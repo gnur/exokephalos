@@ -70,6 +70,40 @@ There is no clock. For time-based filtering, use the current note's `created` va
 
 Each block runs in a fresh sandbox. It cannot mutate notes or access the filesystem, environment, network, processes, terminal, or clock. Block source is limited to 64 KiB, output to 256 KiB, and execution is time-bounded.
 
+## Recipe tables
+
+Use a fenced `recipe-grid` block to describe a recipe as plain text. The PWA asks the authenticated xo-syncd server to validate and render the block as a cached SVG recipe merge table. YAML is recommended; JSON with the same fields is also accepted by the YAML parser. There is no `format` field. The stored Markdown remains the source of truth; rendering does not rewrite it. If the server is offline or the block is invalid, the readable source remains available.
+
+```recipe-grid
+title: Lemon dressing
+yield: 2 servings
+prep:
+  - Set out a small bowl.
+nodes:
+  - id: oil
+    qty: 2
+    unit: tbsp
+    name: Olive oil
+  - id: lemon
+    qty: 1
+    unit: tbsp
+    name: Lemon juice
+  - id: whisk
+    op: Whisk together
+    inputs: [oil, lemon]
+  - id: finish
+    op: Taste and serve
+    inputs: [whisk]
+```
+
+The document has `title` and `yield` strings, optional `prep` string list, and a `nodes` list. Ingredient nodes have unique `id`, `name`, and optional nonnegative numeric `qty` and `unit`. Operation nodes have unique `id`, `op`, and ordered `inputs` IDs. Keep each node either an ingredient or an operation. Inputs are ordered and may refer to later-declared nodes. The recipe must be one connected, acyclic, single-consumer merge tree ending in exactly one operation; do not reuse a node in multiple operations. Split portions explicitly (for example `salt_brine` and `salt_finish`, each with its own quantity). Ordered inputs determine ingredient row order. Unary sequential operations are valid. Non-consuming tasks such as preheating belong in `prep`, not as grid nodes. Do not include raw SVG/HTML, image markup, executable code, or a Steel block to generate the table. The renderer accepts blocks up to 64 KiB and bounds node count/depth and labels.
+
+The JSON equivalent uses the same keys and node shapes, for example:
+
+```recipe-grid
+{"title":"Lemon dressing","yield":"2 servings","prep":[],"nodes":[{"id":"oil","qty":2,"unit":"tbsp","name":"Olive oil"},{"id":"lemon","qty":1,"unit":"tbsp","name":"Lemon juice"},{"id":"whisk","op":"Whisk together","inputs":["oil","lemon"]}]}
+```
+
 ## Steel configuration
 
 The native client is configured in `~/.config/xo/config.scm`:
@@ -333,7 +367,26 @@ mod tests {
         assert!(document.contains("https://notes.example.test/api/item/task"));
         assert!(document.contains("(current-note-id)"));
         assert!(document.contains("JSON object keys become symbols"));
+        assert!(document.contains("fenced `recipe-grid` block"));
+        assert!(document.contains("salt_brine"));
+        assert!(document.contains("Ordered inputs determine ingredient row order"));
+        assert!(document.contains("\"title\":\"Lemon dressing\""));
         assert!(!document.contains("{{BASE_URL}}"));
+    }
+
+    #[test]
+    fn documented_yaml_and_json_recipe_examples_parse() {
+        let recipe_section = DOCUMENT.split("## Recipe tables").nth(1).unwrap();
+        let examples = recipe_section
+            .split("```recipe-grid\n")
+            .skip(1)
+            .take(2)
+            .map(|block| block.split_once("\n```").unwrap().0)
+            .collect::<Vec<_>>();
+        assert_eq!(examples.len(), 2);
+        for example in examples {
+            crate::recipe_grid::parse_recipe_grid(example).unwrap();
+        }
     }
 
     #[test]

@@ -253,7 +253,8 @@ jobs:
     env:
       XO_VERSION: ${{ needs.prepare_release.outputs.version }}
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && matrix.pull_request_runner || matrix.trusted_runner) }}
-    timeout-minutes: 30
+    # This limits execution, not GitHub's separate runner-acquisition window.
+    timeout-minutes: ${{ matrix.target == 'aarch64-apple-darwin' && 10 || 30 }}
     strategy:
       fail-fast: false
       matrix:

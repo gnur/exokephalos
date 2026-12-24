@@ -1,0 +1,39 @@
+name: Retry macOS runner acquisition
+
+on:
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: write
+  checks: read
+
+concurrency:
+  group: retry-macos-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # workflow_run has write permissions even for fork PRs. Only load code
+      # from our default branch, never from the triggering run or its artifacts.
+      - name: Checkout trusted retry controller
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Test retry policy
+        run: node --test .github/scripts/retry-macos.test.cjs
+
+      - name: Retry only unstarted macOS acquisition failures
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const retry = require('./.github/scripts/retry-macos.cjs');
+            await retry({ github, context, core });

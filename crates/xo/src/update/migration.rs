@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use xo_config::{Kind, UPDATE_PROTOCOL};
 
 use super::release;
+#[cfg(not(windows))]
 use super::service::Service;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -117,6 +118,7 @@ pub fn target_plan(staged: &Path, request: &Request) -> Result<Plan> {
     Ok(plan)
 }
 
+#[cfg(not(windows))]
 pub fn service_config(service: &Service, home: &Path) -> Result<PathBuf> {
     let mut arguments = service.arguments.iter();
     while let Some(argument) = arguments.next() {
@@ -142,6 +144,7 @@ pub fn service_config(service: &Service, home: &Path) -> Result<PathBuf> {
     Ok(xo_config::syncd::default_path(home))
 }
 
+#[cfg(not(windows))]
 pub fn validate_service(
     staged: &Path,
     service: &Service,

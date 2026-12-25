@@ -8,13 +8,21 @@ mod service;
 #[cfg(not(windows))]
 mod transaction;
 
+#[cfg(not(windows))]
 use std::io::{IsTerminal as _, Write as _};
-use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(not(windows))]
 use std::process::Command;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::bail;
+#[cfg(not(windows))]
+use anyhow::{Context as _, ensure};
 use clap::Args;
+#[cfg(not(windows))]
 use xo_config::Kind;
 
 pub use migration::produce as produce_migration_plan;
@@ -141,7 +149,7 @@ pub fn run(options: &Options) -> Result<Outcome> {
     #[cfg(windows)]
     {
         let _ = options;
-        bail!(
+        return bail!(
             "Self-update is not supported on Windows yet. Use the manual Windows setup: download the matching x86_64-pc-windows-msvc release ZIP from https://github.com/gnur/exokephalos/releases, stop xo-syncd if it is running, back up your installed files, extract and replace xo.exe, xo-lsp.exe and xo-syncd.exe, preserve your existing configuration, then restart xo-syncd if it was running. See docs/updating.md#manual-windows-update."
         );
     }

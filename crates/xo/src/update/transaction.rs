@@ -531,24 +531,12 @@ fn windows_acl(path: &Path) -> Result<String> {
 
 #[cfg(windows)]
 fn private_windows_directory(path: &Path) -> Result<()> {
-    let sid =
-        windows_powershell("[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value")?;
-    ensure!(
-        sid.starts_with("S-1-")
-            && sid
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'S' | b'-')),
-        "invalid Windows account SID"
-    );
-    let output = std::process::Command::new("icacls.exe")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "cannot make update staging private: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    // Replace the entire DACL. Removing inheritance alone leaves explicit
+    // entries from the directory's default security descriptor untouched.
+    windows_powershell(&format!(
+        "$identity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $acl=[System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true,$false); $acl.SetOwner($identity); $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $acl.AddAccessRule($rule); [System.IO.Directory]::SetAccessControl({},$acl)",
+        quote_powershell_path(path)?
+    ))?;
     Ok(())
 }
 
@@ -777,11 +765,35 @@ mod tests {
         assert_eq!(std::fs::metadata(work)?.mode() & 0o777, 0o700);
         #[cfg(windows)]
         {
-            let private = windows_powershell(&format!(
-                "$acl=Get-Acl -LiteralPath {}; $identity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; ($acl.AreAccessRulesProtected -and $acl.Access.Count -eq 1 -and $acl.Access[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -eq $identity).ToString()",
+            let report = windows_powershell(&format!(
+                "$acl=Get-Acl -LiteralPath {}; $identity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $rules=@($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) | ForEach-Object {{ [pscustomobject]@{{sid=$_.IdentityReference.Value; inherited=$_.IsInherited; allow=($_.AccessControlType -eq 'Allow'); full=((($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl)) -eq [System.Security.AccessControl.FileSystemRights]::FullControl); inheritance=[int]$_.InheritanceFlags; propagation=[int]$_.PropagationFlags}} }}); [pscustomobject]@{{protected=$acl.AreAccessRulesProtected; userSid=$identity.Value; sddl=$acl.Sddl; rules=$rules}} | ConvertTo-Json -Depth 4 -Compress",
                 quote_powershell_path(&work)?
             ))?;
-            assert_eq!(private, "True");
+            let acl: serde_json::Value = serde_json::from_str(&report)?;
+            assert_eq!(acl["protected"], true, "{report}");
+            let rules = acl["rules"].as_array().context("missing ACL rules")?;
+            assert!(!rules.is_empty(), "{report}");
+            for rule in rules {
+                assert_eq!(rule["sid"], acl["userSid"], "{report}");
+                assert_eq!(rule["inherited"], false, "{report}");
+                assert_eq!(rule["allow"], true, "{report}");
+                assert_eq!(rule["full"], true, "{report}");
+            }
+            assert!(
+                rules.iter().any(|rule| rule["propagation"]
+                    .as_u64()
+                    .is_some_and(|flags| flags & 2 == 0)),
+                "directory itself must be accessible: {report}"
+            );
+            assert!(
+                rules.iter().any(|rule| rule["inheritance"]
+                    .as_u64()
+                    .is_some_and(|flags| flags & 3 == 3)
+                    && rule["propagation"]
+                        .as_u64()
+                        .is_some_and(|flags| flags & 1 == 0)),
+                "private ACL must inherit to files and nested directories: {report}"
+            );
         }
         Ok(())
     }

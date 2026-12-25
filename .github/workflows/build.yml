@@ -319,7 +319,7 @@ jobs:
             "target/${{ matrix.target }}/release/${binary}${extension}" --version | grep -F "${XO_VERSION}"
           done
 
-      - name: Test updater library against the native platform filesystem
+      - name: Test updater protocol and supported-platform filesystem
         run: |
           cargo test -p xo-config --release --locked --target ${{ matrix.target }}
           cargo test -p xo --lib update:: --release --locked --target ${{ matrix.target }}
@@ -329,7 +329,13 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Test native updater migration and interrupted-update recovery
+      - name: Test Windows manual-update notice
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python tests/update-windows-notice.py --binary "target/${{ matrix.target }}/release/xo.exe"
+
+      - name: Test supported-platform updater migration and recovery
+        if: runner.os != 'Windows'
         # python3 is not guaranteed to be an executable alias on Windows.
         # setup-python supplies `python` consistently on every native target.
         # Kept separate from signing and live GitHub access for offline tests.

@@ -64,15 +64,6 @@ enum Command {
         #[arg(long)]
         request: PathBuf,
     },
-    #[command(hide = true)]
-    UpdateApply {
-        #[arg(long)]
-        directory: PathBuf,
-        #[arg(long)]
-        parent_pid: u32,
-        #[arg(long)]
-        recover: bool,
-    },
     /// Print a default ~/.config/xo/config.scm document to stdout.
     ConfigInit,
     /// Validate a local config without login, network access or opening state.
@@ -151,17 +142,6 @@ async fn main() -> Result<()> {
         Some(Command::Update(_)) => unreachable!(),
         Some(Command::UpdateInventory) => println!("{}", xo::update::inventory()),
         Some(Command::UpdatePlan { request }) => xo::update::produce_migration_plan(request)?,
-        Some(Command::UpdateApply {
-            directory,
-            parent_pid,
-            recover,
-        }) => {
-            let (directory, parent_pid, recover) = (directory.clone(), *parent_pid, *recover);
-            tokio::task::spawn_blocking(move || {
-                xo::update::apply_helper(&directory, parent_pid, recover)
-            })
-            .await??;
-        }
         Some(Command::ConfigInit) => print!("{}", XoConfig::default().document()?),
         Some(Command::ConfigCheck { config }) => {
             let home = home_dir()?;

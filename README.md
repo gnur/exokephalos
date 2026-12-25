@@ -33,7 +33,9 @@ services. Preview with `xo update --dry-run` or check availability with
 `xo update --check`. Release verification requires GitHub CLI (`gh`) with
 attestation support. Repeat installer runs delegate to this updater.
 See [updating and recovery](docs/updating.md) for custom config paths, platform
-support, manual migration blockers, and recovery instructions.
+support, manual migration blockers, and recovery instructions. On Windows,
+`xo update` directs you to the documented manual release setup; it does not
+replace Windows executables.
 
 ### 2. Configure Pocket ID
 

@@ -1,12 +1,16 @@
 //! Explicit, authenticated self-update transactions. No workspace is opened.
+#![cfg_attr(windows, allow(dead_code))]
 
 mod migration;
 mod release;
+#[cfg(not(windows))]
 mod service;
+#[cfg(not(windows))]
 mod transaction;
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
@@ -50,15 +54,16 @@ pub enum Outcome {
     Current,
     Updated,
     Available,
-    HandedOff,
 }
 
+#[cfg(not(windows))]
 struct Installation {
     directory: PathBuf,
     binaries: Vec<PathBuf>,
     hashes: Vec<String>,
 }
 
+#[cfg(not(windows))]
 impl Installation {
     fn detect(check_versions: bool) -> Result<Self> {
         let executable = std::fs::canonicalize(std::env::current_exe()?)?;
@@ -133,6 +138,19 @@ impl Installation {
 }
 
 pub fn run(options: &Options) -> Result<Outcome> {
+    #[cfg(windows)]
+    {
+        let _ = options;
+        bail!(
+            "Self-update is not supported on Windows yet. Use the manual Windows setup: download the matching x86_64-pc-windows-msvc release ZIP from https://github.com/gnur/exokephalos/releases, stop xo-syncd if it is running, back up your installed files, extract and replace xo.exe, xo-lsp.exe and xo-syncd.exe, preserve your existing configuration, then restart xo-syncd if it was running. See docs/updating.md#manual-windows-update."
+        );
+    }
+    #[cfg(not(windows))]
+    run_native(options)
+}
+
+#[cfg(not(windows))]
+fn run_native(options: &Options) -> Result<Outcome> {
     release::target()?;
     let installation = Installation::detect(!options.recover)?;
     let home = crate::config::home_dir()?;
@@ -209,7 +227,6 @@ pub fn run(options: &Options) -> Result<Outcome> {
         return Ok(Outcome::Available);
     }
     apply_prepared(
-        temporary.path(),
         &installation,
         &home,
         selected.tag_name,
@@ -218,48 +235,40 @@ pub fn run(options: &Options) -> Result<Outcome> {
     )
 }
 
+#[cfg(not(windows))]
 fn recover(installation: &Installation, home: &Path, yes: bool) -> Result<Outcome> {
     confirm(
         yes,
         "Restore the interrupted update's original files and running services?",
     )?;
-    #[cfg(windows)]
-    {
-        let _ = home;
-        handoff(
-            &installation.directory.join(transaction::WORK_DIRECTORY),
-            true,
-        )
+    let _lock = transaction::lock(&installation.directory)?;
+    let directory = installation.directory.join(transaction::WORK_DIRECTORY);
+    let mut journal =
+        transaction::read(&directory).context("no usable interrupted update journal")?;
+    if journal.services_touched {
+        service::refresh_recovery(&mut journal.services, &installation.syncd(), home)?;
     }
-    #[cfg(not(windows))]
-    {
-        let _lock = transaction::lock(&installation.directory)?;
-        let directory = installation.directory.join(transaction::WORK_DIRECTORY);
-        let mut journal =
-            transaction::read(&directory).context("no usable interrupted update journal")?;
-        if journal.services_touched {
-            service::refresh_recovery(&mut journal.services, &installation.syncd(), home)?;
-        }
-        service::ensure_no_unmanaged(
-            &installation.binaries,
-            &journal.services,
-            std::process::id(),
-        )?;
-        transaction::rollback(&directory, &mut journal, &service::NativeManager)?;
-        println!(
-            "Recovery verified. Original files and previously running services restored. Backups: {}",
-            directory.display()
-        );
-        Ok(Outcome::Updated)
-    }
+    service::ensure_no_unmanaged(
+        &installation.binaries,
+        &journal.services,
+        std::process::id(),
+    )?;
+    transaction::rollback(&directory, &mut journal, &service::NativeManager)?;
+    println!(
+        "Recovery verified. Original files and previously running services restored. Backups: {}",
+        directory.display()
+    );
+    Ok(Outcome::Updated)
 }
 
+#[cfg(not(windows))]
 struct PreparedUpdate {
     files: Vec<(PathBuf, PathBuf)>,
     expected: Vec<String>,
     services: Vec<service::Service>,
 }
 
+#[cfg(not(windows))]
 fn preflight(
     staged: &Path,
     installation: &Installation,
@@ -324,8 +333,8 @@ fn preflight(
     })
 }
 
+#[cfg(not(windows))]
 fn apply_prepared(
-    staged: &Path,
     installation: &Installation,
     home: &Path,
     version: String,
@@ -353,10 +362,6 @@ fn apply_prepared(
         );
     }
     let directory = transaction::workspace(&installation.directory)?;
-    transaction::copy_helper(
-        &staged.join(release::binary("xo")),
-        &directory.join(release::binary("helper")),
-    )?;
     let journal = transaction::prepare(&directory, version, &prepared.files, prepared.services)?;
     for (replacement, expected) in journal.replacements.iter().zip(&prepared.expected) {
         ensure!(
@@ -367,25 +372,17 @@ fn apply_prepared(
     for service in &journal.services {
         service::recheck(service, &installation.syncd(), home)?;
     }
-    #[cfg(windows)]
-    {
-        // A copy outside the destination path can replace xo.exe after this
-        // process exits. Everything needed is persisted before handoff.
-        return handoff(&directory, false);
-    }
-    #[cfg(not(windows))]
-    {
-        let mut journal = journal;
-        transaction::execute(&directory, &mut journal, &service::NativeManager)?;
-        println!(
-            "Updated to {}. Previously running services verified. Backups: {}",
-            journal.version,
-            directory.display()
-        );
-        Ok(Outcome::Updated)
-    }
+    let mut journal = journal;
+    transaction::execute(&directory, &mut journal, &service::NativeManager)?;
+    println!(
+        "Updated to {}. Previously running services verified. Backups: {}",
+        journal.version,
+        directory.display()
+    );
+    Ok(Outcome::Updated)
 }
 
+#[cfg(not(windows))]
 fn configurations(
     options: &Options,
     installation: &Installation,
@@ -432,6 +429,7 @@ fn configurations(
     })
 }
 
+#[cfg(not(windows))]
 fn add_config(
     files: &mut Vec<migration::Input>,
     kind: Kind,
@@ -454,6 +452,7 @@ fn add_config(
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn confirm(yes: bool, message: &str) -> Result<()> {
     if yes {
         return Ok(());
@@ -471,87 +470,6 @@ fn confirm(yes: bool, message: &str) -> Result<()> {
         "update cancelled; no installed files or services changed"
     );
     Ok(())
-}
-
-#[cfg(windows)]
-fn handoff(directory: &Path, recover: bool) -> Result<Outcome> {
-    let mut command = Command::new(directory.join("helper.exe"));
-    command
-        .arg("update-apply")
-        .arg("--directory")
-        .arg(directory)
-        .arg("--parent-pid")
-        .arg(std::process::id().to_string());
-    if recover {
-        command.arg("--recover");
-    }
-    command
-        .spawn()
-        .context("could not start Windows replacement helper; installed files unchanged")?;
-    println!(
-        "Update handed to the helper; it will finish after this process exits. This is not a completion report. Check {} for the final outcome.",
-        directory.join("result.txt").display()
-    );
-    Ok(Outcome::HandedOff)
-}
-
-/// Internal replacement/recovery helper; never opens a workspace or logs in.
-pub fn apply_helper(directory: &Path, parent_pid: u32, recover: bool) -> Result<()> {
-    let result = finish_helper(directory, parent_pid, recover);
-    let status = match &result {
-        Ok(status) => status.clone(),
-        Err(error) => format!("FAILED: {error:#}"),
-    };
-    std::fs::write(directory.join("result.txt"), &status)?;
-    println!("{status}");
-    result.map(|_| ())
-}
-
-fn finish_helper(directory: &Path, parent_pid: u32, recover: bool) -> Result<String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while service::process_exists(parent_pid) {
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "parent updater did not exit; installed files unchanged"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    let installation = directory
-        .parent()
-        .context("missing installation directory")?;
-    ensure!(
-        directory == installation.join(transaction::WORK_DIRECTORY),
-        "invalid helper journal directory"
-    );
-    let _lock = transaction::lock(installation)?;
-    let mut journal = transaction::read(directory)?;
-    let paths = journal
-        .replacements
-        .iter()
-        .map(|replacement| replacement.path.clone())
-        .collect::<Vec<_>>();
-    let result = (|| {
-        let home = crate::config::home_dir()?;
-        let executable = installation.join(release::binary("xo-syncd"));
-        if recover && journal.services_touched {
-            service::refresh_recovery(&mut journal.services, &executable, &home)?;
-        } else if !recover {
-            for service in &journal.services {
-                service::recheck(service, &executable, &home)?;
-            }
-        }
-        service::ensure_no_unmanaged(&paths, &journal.services, parent_pid)?;
-        if recover {
-            transaction::rollback(directory, &mut journal, &service::NativeManager)
-        } else {
-            transaction::execute(directory, &mut journal, &service::NativeManager)
-        }
-    })();
-    result?;
-    Ok(format!(
-        "Completed: {:?}, release {}",
-        journal.phase, journal.version
-    ))
 }
 
 /// Release tooling uses the executable's inventory, not duplicated constants.

@@ -217,17 +217,6 @@ fn durable_copy(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn copy_helper(source: &Path, destination: &Path) -> Result<()> {
-    durable_copy(source, destination)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o700))?;
-        File::open(destination)?.sync_all()?;
-    }
-    Ok(())
-}
-
 /// Probe temporary files only, not installed files, including during dry runs.
 pub fn preflight_storage(installation: &Path, files: &[(PathBuf, PathBuf)]) -> Result<()> {
     let mut needed = 1024 * 1024_u64;
@@ -538,8 +527,10 @@ fn install(source: &Path, replacement: &Replacement) -> Result<()> {
 
 #[cfg(windows)]
 fn replace_windows_file(source: &Path, destination: &Path) -> Result<()> {
+    // PowerShell coerces $null to "" for a System.String parameter. The .NET
+    // Replace overload needs a genuine null to disable its optional backup.
     windows_powershell(&format!(
-        "$source={}; $destination={}; if ([System.IO.File]::Exists($destination)) {{ [System.IO.File]::Replace($source,$destination,$null) }} else {{ [System.IO.File]::Move($source,$destination) }}",
+        "$source={}; $destination={}; if ([System.IO.File]::Exists($destination)) {{ [System.IO.File]::Replace($source,$destination,[System.Management.Automation.Language.NullString]::Value) }} else {{ [System.IO.File]::Move($source,$destination) }}",
         quote_powershell_path(source)?, quote_powershell_path(destination)?
     )).context("replace Windows destination while preserving its security metadata")?;
     Ok(())
@@ -614,6 +605,7 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(not(windows))]
 mod tests {
     use std::cell::RefCell;
 

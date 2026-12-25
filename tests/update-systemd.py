@@ -19,7 +19,7 @@ import time
 import uuid
 import urllib.request
 
-PROPERTIES = "LoadState,ActiveState,MainPID,ExecStart,WorkingDirectory,User,Environment,EnvironmentFiles,RootDirectory,DynamicUser,NeedDaemonReload,FragmentPath,DropInPaths"
+PROPERTIES = "LoadState,ActiveState,MainPID,ExecStart,WorkingDirectory,User,Environment,EnvironmentFiles,RootDirectory,RootImage,DynamicUser,Transient,NeedDaemonReload,FragmentPath,DropInPaths"
 
 
 def systemctl(*args: str, check: bool = True) -> str:

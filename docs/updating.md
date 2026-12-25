@@ -66,8 +66,10 @@ gracefully stop before replacements; `xo-syncd` handles SIGINT and Unix SIGTERM.
 Restart checks require an active service, local `/healthz`, and the matching
 embedded PWA `/version.json` release version. Stopped services stay stopped.
 
-Complex/ambiguous service environments, other-user/private-root deployments,
+Complex/ambiguous service environments, other-user/private-root/image deployments,
 unresolved arguments and transitioning services block automation with guidance.
+Transient systemd jobs are rejected: they can disappear on stop and therefore
+cannot reliably be restarted by unit name. Use a persistent unit instead.
 Close affected running TUI/editor/LSP sessions or stop unmanaged daemons before
 updating: arbitrary processes are never killed by name. Windows uses a detached
 helper after the parent updater exits; the parent reports **handoff, not
@@ -90,7 +92,7 @@ separate state backup/migration procedure is available.
 
 An installation lock, source hashes and private durable journal protect the
 transaction. Backups and staged files are kept in `INSTALL_DIR/.xo-update`
-(mode 0700 on Unix; owner-only inherited ACLs on Windows). Unix ownership/modes
+(mode 0700 on Unix; updating-account-only inherited ACLs on Windows). Unix ownership/modes
 and Windows destination ACLs are preserved. Replacements use per-file atomic renames on destination
 filesystems; a multi-file upgrade is **not** claimed to be atomic. Failure rolls
 back changed binaries/configs and restores the original running-service set.

@@ -525,16 +525,30 @@ fn install(source: &Path, replacement: &Replacement) -> Result<()> {
 fn windows_acl(path: &Path) -> Result<String> {
     windows_powershell(&format!(
         "(Get-Acl -LiteralPath {}).Sddl",
-        quote_powershell(path.to_str().context("non-UTF-8 ACL path")?)
+        quote_powershell_path(path)?
     ))
 }
 
 #[cfg(windows)]
 fn private_windows_directory(path: &Path) -> Result<()> {
-    windows_powershell(&format!(
-        "$identity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $acl=[System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true,$false); $acl.SetOwner($identity); $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $acl.AddAccessRule($rule); Set-Acl -LiteralPath {} -AclObject $acl",
-        quote_powershell(path.to_str().context("non-UTF-8 update directory")?)
-    ))?;
+    let sid =
+        windows_powershell("[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value")?;
+    ensure!(
+        sid.starts_with("S-1-")
+            && sid
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'S' | b'-')),
+        "invalid Windows account SID"
+    );
+    let output = std::process::Command::new("icacls.exe")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "cannot make update staging private: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     Ok(())
 }
 
@@ -543,7 +557,7 @@ fn set_windows_acl(path: &Path, descriptor: &str) -> Result<()> {
     windows_powershell(&format!(
         "$acl=New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm({}); Set-Acl -LiteralPath {} -AclObject $acl",
         quote_powershell(descriptor),
-        quote_powershell(path.to_str().context("non-UTF-8 ACL path")?)
+        quote_powershell_path(path)?
     ))?;
     Ok(())
 }
@@ -554,11 +568,25 @@ fn quote_powershell(value: &str) -> String {
 }
 
 #[cfg(windows)]
+fn quote_powershell_path(path: &Path) -> Result<String> {
+    let path = path.to_str().context("non-UTF-8 ACL path")?;
+    // Rust canonical paths use Win32 verbatim prefixes. Windows PowerShell's
+    // filesystem provider expects DOS/UNC paths, unlike native file APIs.
+    let provider_path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    };
+    Ok(quote_powershell(&provider_path))
+}
+
+#[cfg(windows)]
 fn windows_powershell(script: &str) -> Result<String> {
-    let output = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); {script}")]).output()?;
+    let output = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}")]).output()?;
     ensure!(
         output.status.success(),
-        "cannot preserve Windows ACLs; use the installation's owning account/manager"
+        "cannot preserve Windows ACLs; use the installation's owning account/manager: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
@@ -577,6 +605,12 @@ mod tests {
 
     use super::*;
     use crate::update::service::Controller;
+
+    fn canonical_tempdir() -> Result<tempfile::TempDir> {
+        Ok(tempfile::tempdir_in(std::fs::canonicalize(
+            std::env::temp_dir(),
+        )?)?)
+    }
 
     struct Mock {
         path: PathBuf,
@@ -654,7 +688,7 @@ mod tests {
 
     #[test]
     fn success_preserves_stopped_services_and_keeps_backups() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, manager) = fixture(directory.path())?;
         execute(directory.path(), &mut journal, &manager)?;
         assert_eq!(std::fs::read(&manager.path)?, b"new");
@@ -669,7 +703,7 @@ mod tests {
 
     #[test]
     fn failed_health_restores_files_and_service_state() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, mut manager) = fixture(directory.path())?;
         manager.fail_health = true;
         assert!(execute(directory.path(), &mut journal, &manager).is_err());
@@ -689,7 +723,7 @@ mod tests {
 
     #[test]
     fn concurrent_edits_block_before_any_service_operation() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, manager) = fixture(directory.path())?;
         std::fs::write(&manager.path, "user edit")?;
         assert!(execute(directory.path(), &mut journal, &manager).is_err());
@@ -700,7 +734,7 @@ mod tests {
 
     #[test]
     fn interruption_after_replacement_recovers_from_disk() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, manager) = fixture(directory.path())?;
         journal.phase = Phase::Applying;
         journal.replacements[0].intent = true;
@@ -715,7 +749,7 @@ mod tests {
 
     #[test]
     fn recovery_never_overwrites_a_post_update_user_edit() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, manager) = fixture(directory.path())?;
         journal.phase = Phase::Applying;
         journal.replacements[0].intent = true;
@@ -727,7 +761,7 @@ mod tests {
 
     #[test]
     fn simultaneous_updaters_cannot_acquire_the_same_lock() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let _lock = lock(directory.path())?;
         assert!(lock(directory.path()).is_err());
         Ok(())
@@ -735,7 +769,7 @@ mod tests {
 
     #[test]
     fn staging_directory_is_private_on_the_native_platform() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let work = workspace(directory.path())?;
         #[cfg(unix)]
         assert_eq!(std::fs::metadata(work)?.mode() & 0o777, 0o700);
@@ -743,7 +777,7 @@ mod tests {
         {
             let private = windows_powershell(&format!(
                 "$acl=Get-Acl -LiteralPath {}; $identity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; ($acl.AreAccessRulesProtected -and $acl.Access.Count -eq 1 -and $acl.Access[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -eq $identity).ToString()",
-                quote_powershell(work.to_str().context("work path")?)
+                quote_powershell_path(&work)?
             ))?;
             assert_eq!(private, "True");
         }
@@ -752,7 +786,7 @@ mod tests {
 
     #[test]
     fn stopping_failure_never_changes_binaries() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, mut manager) = fixture(directory.path())?;
         manager.fail_stop = true;
         assert!(execute(directory.path(), &mut journal, &manager).is_err());
@@ -761,9 +795,27 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn canonical_paths_are_normalized_only_at_the_powershell_boundary() -> Result<()> {
+        assert_eq!(
+            quote_powershell_path(Path::new(r"\\?\C:\Users\my notes\config.scm"))?,
+            "'C:\\Users\\my notes\\config.scm'"
+        );
+        assert_eq!(
+            quote_powershell_path(Path::new(r"\\?\UNC\server\share\config.scm"))?,
+            "'\\\\server\\share\\config.scm'"
+        );
+        assert_eq!(
+            quote_powershell_path(Path::new(r"C:\O'Brien\config.scm"))?,
+            "'C:\\O''Brien\\config.scm'"
+        );
+        Ok(())
+    }
+
     #[test]
     fn failed_new_service_start_is_rolled_back_and_old_service_starts() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, mut manager) = fixture(directory.path())?;
         manager.fail_start_new = true;
         assert!(execute(directory.path(), &mut journal, &manager).is_err());
@@ -814,7 +866,7 @@ mod tests {
 
     #[test]
     fn partial_multifile_failure_restores_every_changed_file() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, manager) = two_files(directory.path())?;
         let error = execute_with(
             directory.path(),
@@ -837,7 +889,7 @@ mod tests {
 
     #[test]
     fn failed_rollback_keeps_a_recoverable_journal_and_never_claims_success() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = canonical_tempdir()?;
         let (mut journal, manager) = two_files(directory.path())?;
         let error = execute_with(
             directory.path(),

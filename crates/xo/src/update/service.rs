@@ -316,7 +316,7 @@ fn inspect_systemd(
 ) -> Result<Option<Service>> {
     let output = match systemctl(controller).args([
         "show", name,
-        "--property=LoadState,ActiveState,MainPID,ExecStart,WorkingDirectory,User,Environment,EnvironmentFiles,RootDirectory,DynamicUser,NeedDaemonReload,FragmentPath,DropInPaths",
+        "--property=LoadState,ActiveState,MainPID,ExecStart,WorkingDirectory,User,Environment,EnvironmentFiles,RootDirectory,RootImage,DynamicUser,Transient,NeedDaemonReload,FragmentPath,DropInPaths",
     ]).output() {
         Ok(output) if output.status.success() => output,
         _ => return Ok(None), // No manager/bus on many native-only installations.
@@ -432,6 +432,14 @@ fn check_systemd_environment(
     home: &Path,
     fields: &SystemdFields<'_>,
 ) -> Result<()> {
+    ensure!(
+        fields.get("Transient") != Some(&"yes"),
+        "service {name} is transient and may disappear when stopped; create a persistent unit or update that deployment manually"
+    );
+    ensure!(
+        fields.get("RootImage").is_none_or(|value| value.is_empty()),
+        "service {name} uses a private image; update the image/deployment rather than host binaries"
+    );
     ensure!(
         fields.get("NeedDaemonReload") != Some(&"yes"),
         "service {name} has unapplied unit edits; run systemctl daemon-reload for its scope and retry"
@@ -890,11 +898,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let unit = directory.path().join("xo.service");
         std::fs::write(&unit, "[Service]\nExecStart=/opt/xo-syncd\n")?;
-        let unit_path = unit.to_str().context("unit path")?;
+        // Simulate Linux systemd's slash-separated paths even on Windows.
+        let unit_path = unit.to_str().context("unit path")?.replace('\\', "/");
         let mut fields = SystemdFields::from([
             ("MainPID", "123"),
             ("ActiveState", "active"),
-            ("FragmentPath", unit_path),
+            ("FragmentPath", unit_path.as_str()),
             (
                 "ExecStart",
                 "{ path=/opt/xo-syncd ; argv[]=/opt/xo-syncd --config /config ; start_time=[yesterday] ; pid=123 }",
@@ -919,6 +928,8 @@ mod tests {
             SystemdFields::from([("NeedDaemonReload", "yes")]),
             SystemdFields::from([("EnvironmentFiles", "/private/env")]),
             SystemdFields::from([("DynamicUser", "yes")]),
+            SystemdFields::from([("Transient", "yes")]),
+            SystemdFields::from([("RootImage", "/private/image.raw")]),
             SystemdFields::from([("Environment", "HOME=/another/home")]),
         ] {
             assert!(

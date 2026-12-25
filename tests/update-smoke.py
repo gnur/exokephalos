@@ -22,7 +22,12 @@ def native(path: Path) -> str:
 
 
 def windows_acl(path: Path) -> str:
-    quoted = "'" + str(path.resolve()).replace("'", "''") + "'"
+    value = str(path.resolve())
+    if value.startswith("\\\\?\\UNC\\"):
+        value = "\\\\" + value[len("\\\\?\\UNC\\"):]
+    elif value.startswith("\\\\?\\"):
+        value = value[len("\\\\?\\"):]
+    quoted = "'" + value.replace("'", "''") + "'"
     script = f"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); (Get-Acl -LiteralPath {quoted}).Sddl"
     return subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]).decode("utf-8").strip()
 

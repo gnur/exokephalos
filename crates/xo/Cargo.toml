@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+xo-config = { path = "../xo-config" }
 anyhow.workspace = true
 automerge.workspace = true
 base64.workspace = true
@@ -16,6 +17,7 @@ crossterm.workspace = true
 futures-lite.workspace = true
 futures-util.workspace = true
 fs2.workspace = true
+flate2.workspace = true
 hostname.workspace = true
 image.workspace = true
 rand.workspace = true
@@ -27,13 +29,16 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
+shlex.workspace = true
 steel-core.workspace = true
 tempfile.workspace = true
+tar.workspace = true
 time.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
 zeroize.workspace = true
+zip.workspace = true
 xo-core = { path = "../xo-core", features = ["native", "steel"] }
 
 [lints]

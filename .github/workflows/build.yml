@@ -93,6 +93,7 @@ jobs:
           output="$(sed 's/^  main "$@"$/  echo streamed-main-ran/' install.sh | bash)"
           test "${output}" = streamed-main-ran
           bash tests/install-script.sh
+          python3 tests/release-manifest.py
 
       - name: Install Rust 1.89 with Wasm target
         uses: dtolnay/rust-toolchain@1.89.0
@@ -318,6 +319,29 @@ jobs:
             "target/${{ matrix.target }}/release/${binary}${extension}" --version | grep -F "${XO_VERSION}"
           done
 
+      - name: Set up Python for native updater tests
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Test native updater migration and interrupted-update recovery
+        # python3 is not guaranteed to be an executable alias on Windows.
+        # setup-python supplies `python` consistently on every native target.
+        # Kept separate from signing and live GitHub access for offline tests.
+        shell: bash
+        run: |
+          extension=""
+          if [[ "${{ runner.os }}" == Windows ]]; then
+            extension=".exe"
+          fi
+          python tests/update-smoke.py --binary "target/${{ matrix.target }}/release/xo${extension}"
+
+      - name: Verify daemon graceful updater shutdown signals
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          python tests/update-syncd.py --binary "target/${{ matrix.target }}/release/xo-syncd"
+
       - name: Smoke-test embedded PWA
         if: runner.os == 'Linux'
         shell: bash
@@ -457,6 +481,8 @@ jobs:
     permissions:
       actions: read
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout the released commit
         uses: actions/checkout@v6
@@ -486,6 +512,21 @@ jobs:
       - name: Generate checksums
         working-directory: release-assets
         run: sha256sum xo-* > SHA256SUMS
+
+      - name: Generate versioned self-update manifest
+        shell: bash
+        run: |
+          mkdir release-tools
+          tar -xzf release-assets/xo-x86_64-unknown-linux-gnu.tar.gz -C release-tools xo
+          release-tools/xo update-inventory > release-tools/inventory.json
+          python3 scripts/release-manifest.py --assets release-assets \
+            --inventory release-tools/inventory.json \
+            --version '${{ needs.prepare_release.outputs.version }}' --commit "${GITHUB_SHA}"
+
+      - name: Attest the updater manifest and archive digests
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: release-assets/xo-update.json
 
       - name: Create tagged GitHub Release
         env:

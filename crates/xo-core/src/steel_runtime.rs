@@ -262,6 +262,23 @@ pub fn evaluate_xo_config(source: &str) -> Result<String, SteelConfigError> {
     }
 }
 
+/// Inspect the literal native config without constructing a Steel engine or
+/// creating Steel's runtime home directory. Used by read-only update preflight.
+pub fn inspect_xo_config(source: &str) -> Result<String, SteelConfigError> {
+    if source.len() > MAX_CONFIG_BYTES {
+        return Err(SteelConfigError::TooLarge);
+    }
+    let fields = NativeXoParser::new(source).parse()?;
+    Ok(serde_json::json!({
+        "schema": fields.schema,
+        "state_dir": fields.state_dir,
+        "client_id": fields.client_id,
+        "server": fields.server,
+        "projection": fields.projection,
+    })
+    .to_string())
+}
+
 fn sandbox(now: &str) -> Engine {
     let mut engine = Engine::new_sandboxed();
     engine

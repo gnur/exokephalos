@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Offline native updater protocol/recovery smoke test, including Windows handoff."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def native(path: Path) -> str:
+    value = str(path.resolve())
+    return "\\\\?\\" + value if os.name == "nt" and not value.startswith("\\\\?\\") else value
+
+
+def windows_acl(path: Path) -> str:
+    quoted = "'" + str(path.resolve()).replace("'", "''") + "'"
+    script = f"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); (Get-Acl -LiteralPath {quoted}).Sddl"
+    return subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]).decode("utf-8").strip()
+
+
+def run(binary: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="xo-update-smoke-") as temporary:
+        root = Path(temporary).resolve()
+        home = root / "home"
+        home.mkdir()
+        env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+        suffix = ".exe" if os.name == "nt" else ""
+        installation = root / "bin"
+        installation.mkdir()
+        installed = installation / ("xo" + suffix)
+        shutil.copy2(binary, installed)
+        inventory = json.loads(subprocess.check_output([installed, "update-inventory"], env=env))
+        assert inventory["protocol"] == 1
+        config = root / "config.scm"
+        original = '; keep this comment\n(xo-config (schema 4) (state-dir "~/state") (projection "~/notes"))\n'
+        config.write_text(original)
+        request = root / "request.json"
+        request.write_text(json.dumps({"protocol": 1, "home": str(home), "files": [{"kind": "native", "path": str(config)}]}))
+        plan = json.loads(subprocess.check_output([installed, "update-plan", "--request", request], env=env))
+        assert plan["files"][0]["document"] == original.replace("(schema 4)", "(schema 5)")
+        assert plan["files"][0]["original_hash"] == digest(config)
+        assert config.read_text() == original
+        assert not list(home.iterdir()), "migration preflight must not initialize workspace/runtime state"
+
+        config.write_text(original.replace("(schema 4)", "(schema 99)"))
+        rejected = subprocess.run([installed, "update-plan", "--request", request], env=env, capture_output=True)
+        assert rejected.returncode != 0
+        assert b"newer" in rejected.stderr
+        config.write_text(original)
+
+        # Simulate interruption after replacing both a binary and a config.
+        # A harmless ELF/PE overlay keeps the modified executable runnable.
+        # Recovery must replace that executable after its parent exits on Windows.
+        work = installation / ".xo-update"
+        work.mkdir(mode=0o700)
+        shutil.copy2(binary, work / ("helper" + suffix))
+        replacements = []
+        for index, destination in enumerate([installed, config]):
+            backup = work / f"backup-{index}"
+            candidate = work / f"candidate-{index}"
+            shutil.copy2(destination, backup)
+            if destination == installed:
+                candidate.write_bytes(destination.read_bytes() + b"xo-update-smoke-overlay")
+            else:
+                candidate.write_text(original.replace("(schema 4)", "(schema 5)"))
+            metadata = destination.stat()
+            entry = {
+                "path": native(destination), "backup": native(backup), "candidate": native(candidate),
+                "original_hash": digest(backup), "candidate_hash": digest(candidate), "intent": True,
+            }
+            if os.name != "nt":
+                entry.update(mode=metadata.st_mode, uid=metadata.st_uid, gid=metadata.st_gid)
+            else:
+                entry["acl"] = windows_acl(destination)
+            replacements.append(entry)
+            # copyfile preserves the existing executable's permissions.
+            shutil.copyfile(candidate, destination)
+        (work / "journal.json").write_text(json.dumps({
+            "protocol": 1, "version": "smoke", "phase": "Applying", "replacements": replacements, "services": [],
+        }))
+        completed = subprocess.run([installed, "update", "--recover", "--yes"], env=env, capture_output=True, timeout=120)
+        if completed.returncode:
+            raise RuntimeError(completed.stderr.decode(errors="replace"))
+        assert json.loads((work / "journal.json").read_text())["phase"] == "Recovered", completed.stdout
+        assert digest(installed) == digest(binary)
+        assert config.read_text() == original
+        assert all(Path(entry["backup"]).exists() for entry in replacements)
+        if os.name == "nt":
+            assert "Completed" in (work / "result.txt").read_text()
+            for entry in replacements:
+                assert windows_acl(Path(entry["path"])) == entry["acl"]
+        print("Updater target protocol, manual blocker, binary/config recovery and native handoff passed.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    run(parser.parse_args().binary.resolve())

@@ -55,8 +55,31 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Safely update this installation and migrate local configuration.
+    Update(xo::update::Options),
+    #[command(hide = true)]
+    UpdateInventory,
+    #[command(hide = true)]
+    UpdatePlan {
+        #[arg(long)]
+        request: PathBuf,
+    },
+    #[command(hide = true)]
+    UpdateApply {
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long)]
+        parent_pid: u32,
+        #[arg(long)]
+        recover: bool,
+    },
     /// Print a default ~/.config/xo/config.scm document to stdout.
     ConfigInit,
+    /// Validate a local config without login, network access or opening state.
+    ConfigCheck {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Print the default ~/.config/xo/keys.scm keymap to stdout.
     KeymapInit,
     /// Validate that a Markdown document can be read by the Rust core.
@@ -111,8 +134,41 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    // Blocking downloads, external service managers and filesystem transactions
+    // must not run inside Tokio's async runtime worker.
+    if matches!(cli.command, Some(Command::Update(_))) {
+        let Some(Command::Update(options)) = cli.command else {
+            unreachable!()
+        };
+        let check = options.check;
+        let outcome = tokio::task::spawn_blocking(move || xo::update::run(&options)).await??;
+        if check && outcome == xo::update::Outcome::Available {
+            std::process::exit(10);
+        }
+        return Ok(());
+    }
     match &cli.command {
+        Some(Command::Update(_)) => unreachable!(),
+        Some(Command::UpdateInventory) => println!("{}", xo::update::inventory()),
+        Some(Command::UpdatePlan { request }) => xo::update::produce_migration_plan(request)?,
+        Some(Command::UpdateApply {
+            directory,
+            parent_pid,
+            recover,
+        }) => {
+            let (directory, parent_pid, recover) = (directory.clone(), *parent_pid, *recover);
+            tokio::task::spawn_blocking(move || {
+                xo::update::apply_helper(&directory, parent_pid, recover)
+            })
+            .await??;
+        }
         Some(Command::ConfigInit) => print!("{}", XoConfig::default().document()?),
+        Some(Command::ConfigCheck { config }) => {
+            let home = home_dir()?;
+            let path = config.clone().unwrap_or_else(|| config_path(&home));
+            XoConfig::inspect(&std::fs::read_to_string(path)?, &home)?;
+            println!("Configuration is valid.");
+        }
         Some(Command::KeymapInit) => print!("{}", xo::keymap::DEFAULT_KEYS),
         Some(Command::Validate { path }) => {
             let content = std::fs::read_to_string(path)?;

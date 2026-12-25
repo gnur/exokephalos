@@ -54,6 +54,8 @@ struct Cli {
 enum Command {
     /// Print a default ~/.config/xo-syncd/config.scm document to stdout.
     ConfigInit,
+    /// Validate effective configuration without network access or opening state.
+    ConfigCheck,
 }
 
 #[tokio::main]
@@ -70,6 +72,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let home = std::env::var_os("HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("USERPROFILE")
+            } else {
+                None
+            }
+        })
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let explicit_config = cli.config.is_some();
@@ -97,6 +106,20 @@ async fn main() -> Result<()> {
     let oidc_issuer = cli.oidc_issuer.or(file.oidc_issuer);
     let oidc_audience = cli.oidc_audience.or(file.oidc_audience);
     let oidc_client_id = cli.oidc_client_id.or(file.oidc_client_id);
+    if matches!(cli.command, Some(Command::ConfigCheck)) {
+        if !cli.unsafe_disable_auth {
+            check_oidc_settings(
+                oidc_issuer.as_deref(),
+                oidc_audience.as_deref(),
+                oidc_client_id.as_deref(),
+            )?;
+        }
+        println!(
+            "{}",
+            serde_json::json!({"schema": xo_config::SYNCD_SCHEMA, "bind": bind, "state_dir": state_dir})
+        );
+        return Ok(());
+    }
     let auth = if cli.unsafe_disable_auth {
         auth::Authenticator::unsafe_disabled()
     } else {
@@ -133,8 +156,52 @@ async fn main() -> Result<()> {
         address
     );
 
-    tokio::signal::ctrl_c().await?;
+    shutdown_signal().await?;
     let _ = shutdown_tx.send(());
     server.await.context("join xo-syncd HTTP server")??;
+    Ok(())
+}
+
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = terminate.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+fn check_oidc_settings(
+    issuer: Option<&str>,
+    audience: Option<&str>,
+    client_id: Option<&str>,
+) -> Result<()> {
+    for (name, value) in [
+        ("oidc-issuer", issuer),
+        ("oidc-audience", audience),
+        ("oidc-client-id", client_id),
+    ] {
+        anyhow::ensure!(
+            value.is_some_and(|value| !value.trim().is_empty()),
+            "{name} is required"
+        );
+    }
+    let issuer = reqwest::Url::parse(issuer.context("oidc-issuer is required")?)
+        .context("oidc-issuer must be an HTTP(S) URL")?;
+    anyhow::ensure!(
+        matches!(issuer.scheme(), "http" | "https")
+            && issuer.host_str().is_some()
+            && issuer.username().is_empty()
+            && issuer.password().is_none()
+            && issuer.query().is_none()
+            && issuer.fragment().is_none(),
+        "oidc-issuer must be an HTTP(S) URL without credentials, query or fragment"
+    );
     Ok(())
 }

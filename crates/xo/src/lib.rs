@@ -7,4 +7,5 @@ pub mod oauth;
 pub mod plugin;
 pub mod session;
 pub mod steel_plugin;
+pub mod update;
 pub mod url_capture;

@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+xo-config = { path = "../xo-config" }
 anyhow.workspace = true
 automerge.workspace = true
 blake3.workspace = true

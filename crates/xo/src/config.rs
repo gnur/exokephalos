@@ -18,7 +18,7 @@ pub struct XoConfig {
 }
 
 const fn schema() -> u16 {
-    5
+    xo_config::NATIVE_SCHEMA
 }
 
 impl Default for XoConfig {
@@ -54,8 +54,17 @@ impl XoConfig {
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
         let json = xo_core::steel_runtime::evaluate_xo_config(&source)?;
-        let mut config: Self = serde_json::from_str(&json).context("decode xo configuration")?;
-        if !matches!(config.schema, 4 | 5) {
+        Self::decode(&json, home)
+    }
+
+    /// Validate config without evaluating Steel or opening workspace state.
+    pub fn inspect(source: &str, home: &Path) -> Result<Self> {
+        Self::decode(&xo_core::steel_runtime::inspect_xo_config(source)?, home)
+    }
+
+    fn decode(json: &str, home: &Path) -> Result<Self> {
+        let mut config: Self = serde_json::from_str(json).context("decode xo configuration")?;
+        if !xo_config::NATIVE_READ_SCHEMAS.contains(&config.schema) {
             bail!("unsupported xo configuration schema {}", config.schema);
         }
         config.schema = schema();
@@ -121,6 +130,13 @@ impl XoConfig {
 
 pub fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("USERPROFILE")
+            } else {
+                None
+            }
+        })
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .context("HOME is not set; cannot locate ~/.config/xo/config.scm")

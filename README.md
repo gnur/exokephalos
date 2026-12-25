@@ -24,9 +24,16 @@ bash install.sh
 ```
 
 It installs binaries in `~/.local/bin` and can create a systemd user service for
-`xo-syncd`. On later runs it stops a running daemon before replacing its binary.
-If server configuration already exists, choose an in-place upgrade to preserve
-it or a fresh setup that creates timestamped configuration and state backups.
+`xo-syncd`. When bootstrapping older releases, existing server configuration can
+be preserved in place or replaced with timestamped configuration/state backups.
+
+After installing a release with self-update support, use `xo update` to upgrade
+in place, migrate local configuration, and restart previously running managed
+services. Preview with `xo update --dry-run` or check availability with
+`xo update --check`. Release verification requires GitHub CLI (`gh`) with
+attestation support. Repeat installer runs delegate to this updater.
+See [updating and recovery](docs/updating.md) for custom config paths, platform
+support, manual migration blockers, and recovery instructions.
 
 ### 2. Configure Pocket ID
 

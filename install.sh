@@ -319,6 +319,15 @@ EOF
 }
 
 main() {
+  # Existing installations own upgrade/migration/service recovery. Keep this
+  # installer for first installation and bootstrapping pre-updater releases.
+  if [[ -x "${INSTALL_DIR}/xo" ]] \
+    && "${INSTALL_DIR}/xo" update-inventory >/dev/null 2>&1; then
+    [[ "${REPO}" == gnur/exokephalos ]] \
+      || fatal "Self-update currently trusts gnur/exokephalos only; use your fork's installation manager."
+    log "Using the installed transactional updater..."
+    exec "${INSTALL_DIR}/xo" update "$@"
+  fi
   check_dependencies
   stop_running_syncd
 

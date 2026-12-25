@@ -62,3 +62,21 @@ grep -F '(oidc-client-id "xo-test-client")' "${SYNCD_CONFIG_DIR}/config.scm"
 [[ -d "${SYNC_STATE_DIR}" ]]
 compgen -G "${SYNCD_CONFIG_DIR}/config.scm.backup-*" >/dev/null
 compgen -G "${CUSTOM_STATE_DIR}.backup-*" >/dev/null
+
+# Repeat installs delegate before downloads, prompts or service stops.
+mkdir -p "${INSTALL_DIR}"
+cat > "${INSTALL_DIR}/xo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == update-inventory ]]; then
+  echo '{"protocol":1}'
+elif [[ "$*" == 'update --check' ]]; then
+  echo delegated-update-check
+else
+  exit 1
+fi
+EOF
+chmod +x "${INSTALL_DIR}/xo"
+before="$(wc -l < "${SYSTEMCTL_LOG}")"
+output="$(bash "${ROOT}/install.sh" --check)"
+grep -F delegated-update-check <<< "${output}"
+[[ "$(wc -l < "${SYSTEMCTL_LOG}")" == "${before}" ]]

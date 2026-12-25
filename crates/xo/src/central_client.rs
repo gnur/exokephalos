@@ -262,9 +262,11 @@ async fn synchronize_once(
             event = events.recv() => {
                 match event {
                     Ok(ReplicaEvent::ContentChanged) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = synchronized.send(false);
                         if let Some(message) = replica.generate_sync_message(&mut sync_state).await {
+                            let _ = synchronized.send(false);
                             sender.send(Message::Binary(message.into())).await?;
+                        } else {
+                            publish_settled_status(&sync_state, synchronized);
                         }
                     }
                     Ok(ReplicaEvent::StatusChanged) => {}
@@ -278,11 +280,8 @@ async fn synchronize_once(
                         replica.receive_sync_message(&mut sync_state, &message).await?;
                         if let Some(message) = replica.generate_sync_message(&mut sync_state).await {
                             sender.send(Message::Binary(message.into())).await?;
-                        } else if !sync_state.in_flight
-                            && sync_state.have_responded
-                            && sync_state.their_heads.is_some()
-                        {
-                            let _ = synchronized.send(true);
+                        } else {
+                            publish_settled_status(&sync_state, synchronized);
                         }
                     }
                     Some(Ok(Message::Text(control))) => match ControlMessage::decode(&control)? {
@@ -302,6 +301,14 @@ async fn synchronize_once(
             }
         }
     }
+}
+
+fn publish_settled_status(state: &SyncState, synchronized: &watch::Sender<bool>) {
+    // Applying incoming changes emits ContentChanged too. That queued event
+    // may arrive after the final handshake response, when there is no outgoing
+    // message. It must not leave the completion flag false indefinitely.
+    let _ =
+        synchronized.send(!state.in_flight && state.have_responded && state.their_heads.is_some());
 }
 
 fn authenticated_request(
@@ -338,6 +345,21 @@ fn sync_endpoint(server: &str) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_content_notifications_preserve_settled_sync_status() {
+        let (sender, receiver) = watch::channel(false);
+        let mut state = SyncState::new();
+        publish_settled_status(&state, &sender);
+        assert!(!*receiver.borrow());
+        state.have_responded = true;
+        state.their_heads = Some(vec![]);
+        publish_settled_status(&state, &sender);
+        assert!(*receiver.borrow());
+        state.in_flight = true;
+        publish_settled_status(&state, &sender);
+        assert!(!*receiver.borrow());
+    }
 
     #[test]
     fn server_urls_map_to_the_shared_websocket_endpoint() {

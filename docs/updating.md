@@ -90,7 +90,8 @@ separate state backup/migration procedure is available.
 
 An installation lock, source hashes and private durable journal protect the
 transaction. Backups and staged files are kept in `INSTALL_DIR/.xo-update`
-(mode 0700 on Unix). Replacements use per-file atomic renames on destination
+(mode 0700 on Unix; owner-only inherited ACLs on Windows). Unix ownership/modes
+and Windows destination ACLs are preserved. Replacements use per-file atomic renames on destination
 filesystems; a multi-file upgrade is **not** claimed to be atomic. Failure rolls
 back changed binaries/configs and restores the original running-service set.
 Recovery never overwrites a file edited after replacement.
@@ -144,6 +145,20 @@ second upgrade implementation.
 
 Required CI covers migration/rollback fault tests and offline native protocol and
 interrupted-update recovery on every published platform, including Windows
-executable handoff. Live GitHub provenance/update requests are intentionally not
+executable handoff. Native library tests also exercise preparation, flushes,
+replacement and rollback on each platform's actual filesystem. Unix shutdown
+signal tests are intentionally not run on Windows, where that signal interface
+does not exist. Live GitHub provenance/update requests are intentionally not
 part of offline tests; they fail closed at runtime and are exercised against
 actual published releases, not bypassed in tests.
+
+An additional opt-in Linux integration test requires a working systemd user bus:
+
+```console
+python3 tests/update-systemd.py --xo target/debug/xo --syncd target/debug/xo-syncd
+```
+
+It registers uniquely named temporary runtime units, tests real stop/restart,
+failed-health rollback, stopped-service/enablement preservation, and removes its
+units afterward. It never uses the real `xo-syncd.service`. This is not a required
+CI test because most hosted runners do not provide a systemd user session.

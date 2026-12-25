@@ -63,18 +63,18 @@ pub fn plan(request: &Request) -> Result<Plan> {
             .with_context(|| format!("configuration {}", input.path.display()))?;
         let mut candidate = tempfile::NamedTempFile::new()?;
         candidate.write_all(migration.document.as_bytes())?;
-        match input.kind {
+        let validation = match input.kind {
             Kind::Native => {
-                crate::config::XoConfig::inspect(&migration.document, &request.home)?;
+                crate::config::XoConfig::inspect(&migration.document, &request.home).map(|_| ())
             }
-            Kind::Syncd => {
-                xo_config::syncd::SyncdConfig::load_optional(
-                    candidate.path(),
-                    true,
-                    Some(&request.home),
-                )?;
-            }
-        }
+            Kind::Syncd => xo_config::syncd::SyncdConfig::load_optional(
+                candidate.path(),
+                true,
+                Some(&request.home),
+            )
+            .map(|_| ()),
+        };
+        validation.with_context(|| format!("configuration {}; validate the edited candidate with the target `{} config-check --config CANDIDATE_PATH`", input.path.display(), if input.kind == Kind::Native { "xo" } else { "xo-syncd" }))?;
         files.push(FilePlan {
             path: input.path.clone(),
             original_hash: release::hash_bytes(source.as_bytes()),

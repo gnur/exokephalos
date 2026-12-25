@@ -42,20 +42,22 @@ def run(binary: Path) -> None:
         assert inventory["protocol"] == 1
         config = root / "config.scm"
         original = '; keep this comment\n(xo-config (schema 4) (state-dir "~/state") (projection "~/notes"))\n'
-        config.write_text(original)
+        if os.name == "nt":
+            original = original.replace("\n", "\r\n")
+        config.write_bytes(original.encode())
         request = root / "request.json"
         request.write_text(json.dumps({"protocol": 1, "home": str(home), "files": [{"kind": "native", "path": str(config)}]}))
         plan = json.loads(subprocess.check_output([installed, "update-plan", "--request", request], env=env))
         assert plan["files"][0]["document"] == original.replace("(schema 4)", "(schema 5)")
         assert plan["files"][0]["original_hash"] == digest(config)
-        assert config.read_text() == original
+        assert config.read_bytes().decode() == original
         assert not list(home.iterdir()), "migration preflight must not initialize workspace/runtime state"
 
-        config.write_text(original.replace("(schema 4)", "(schema 99)"))
+        config.write_bytes(original.replace("(schema 4)", "(schema 99)").encode())
         rejected = subprocess.run([installed, "update-plan", "--request", request], env=env, capture_output=True)
         assert rejected.returncode != 0
         assert b"newer" in rejected.stderr
-        config.write_text(original)
+        config.write_bytes(original.encode())
 
         # Simulate interruption after replacing both a binary and a config.
         # A harmless ELF/PE overlay keeps the modified executable runnable.
@@ -71,7 +73,7 @@ def run(binary: Path) -> None:
             if destination == installed:
                 candidate.write_bytes(destination.read_bytes() + b"xo-update-smoke-overlay")
             else:
-                candidate.write_text(original.replace("(schema 4)", "(schema 5)"))
+                candidate.write_bytes(original.replace("(schema 4)", "(schema 5)").encode())
             metadata = destination.stat()
             entry = {
                 "path": native(destination), "backup": native(backup), "candidate": native(candidate),
@@ -92,7 +94,7 @@ def run(binary: Path) -> None:
             raise RuntimeError(completed.stderr.decode(errors="replace"))
         assert json.loads((work / "journal.json").read_text())["phase"] == "Recovered", completed.stdout
         assert digest(installed) == digest(binary)
-        assert config.read_text() == original
+        assert config.read_bytes().decode() == original
         assert all(Path(entry["backup"]).exists() for entry in replacements)
         if os.name == "nt":
             assert "Completed" in (work / "result.txt").read_text()

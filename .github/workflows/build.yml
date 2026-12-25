@@ -319,6 +319,11 @@ jobs:
             "target/${{ matrix.target }}/release/${binary}${extension}" --version | grep -F "${XO_VERSION}"
           done
 
+      - name: Test updater library against the native platform filesystem
+        run: |
+          cargo test -p xo-config --release --locked --target ${{ matrix.target }}
+          cargo test -p xo --lib update:: --release --locked --target ${{ matrix.target }}
+
       - name: Set up Python for native updater tests
         uses: actions/setup-python@v6
         with:

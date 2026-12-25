@@ -352,9 +352,9 @@ fn apply_prepared(
         );
     }
     let directory = transaction::workspace(&installation.directory)?;
-    std::fs::copy(
-        staged.join(release::binary("xo")),
-        directory.join(release::binary("helper")),
+    transaction::copy_helper(
+        &staged.join(release::binary("xo")),
+        &directory.join(release::binary("helper")),
     )?;
     let journal = transaction::prepare(&directory, version, &prepared.files, prepared.services)?;
     for (replacement, expected) in journal.replacements.iter().zip(&prepared.expected) {

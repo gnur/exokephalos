@@ -130,6 +130,8 @@ pub fn workspace(installation: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    private_windows_directory(&directory)?;
     Ok(directory)
 }
 
@@ -158,14 +160,12 @@ pub fn prepare(
         let backup = directory.join(format!("backup-{index}"));
         let candidate = directory.join(format!("candidate-{index}"));
         let original_hash = hash(destination)?;
-        std::fs::copy(destination, &backup)?;
+        durable_copy(destination, &backup)?;
         ensure!(
             hash(&backup)? == original_hash && hash(destination)? == original_hash,
             "file changed during backup; retry"
         );
-        std::fs::copy(source, &candidate)?;
-        File::open(&backup)?.sync_all()?;
-        File::open(&candidate)?.sync_all()?;
+        durable_copy(source, &candidate)?;
         replacements.push(Replacement {
             path: destination.clone(),
             backup,
@@ -193,6 +193,34 @@ pub fn prepare(
     };
     save(directory, &journal)?;
     Ok(journal)
+}
+
+fn durable_copy(source: &Path, destination: &Path) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    // Keep the write handle through FlushFileBuffers: flushing a read-only
+    // File::open handle is not portable to Windows.
+    let mut output = options.open(destination)?;
+    std::io::copy(&mut File::open(source)?, &mut output)?;
+    output.flush()?;
+    output.sync_all()?;
+    Ok(())
+}
+
+pub fn copy_helper(source: &Path, destination: &Path) -> Result<()> {
+    durable_copy(source, destination)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o700))?;
+        File::open(destination)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Probe temporary files only, not installed files, including during dry runs.
@@ -502,6 +530,15 @@ fn windows_acl(path: &Path) -> Result<String> {
 }
 
 #[cfg(windows)]
+fn private_windows_directory(path: &Path) -> Result<()> {
+    windows_powershell(&format!(
+        "$identity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $acl=[System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true,$false); $acl.SetOwner($identity); $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $acl.AddAccessRule($rule); Set-Acl -LiteralPath {} -AclObject $acl",
+        quote_powershell(path.to_str().context("non-UTF-8 update directory")?)
+    ))?;
+    Ok(())
+}
+
+#[cfg(windows)]
 fn set_windows_acl(path: &Path, descriptor: &str) -> Result<()> {
     windows_powershell(&format!(
         "$acl=New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm({}); Set-Acl -LiteralPath {} -AclObject $acl",
@@ -693,6 +730,23 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let _lock = lock(directory.path())?;
         assert!(lock(directory.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn staging_directory_is_private_on_the_native_platform() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let work = workspace(directory.path())?;
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(work)?.mode() & 0o777, 0o700);
+        #[cfg(windows)]
+        {
+            let private = windows_powershell(&format!(
+                "$acl=Get-Acl -LiteralPath {}; $identity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; ($acl.AreAccessRulesProtected -and $acl.Access.Count -eq 1 -and $acl.Access[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -eq $identity).ToString()",
+                quote_powershell(work.to_str().context("work path")?)
+            ))?;
+            assert_eq!(private, "True");
+        }
         Ok(())
     }
 

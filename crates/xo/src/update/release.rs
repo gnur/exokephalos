@@ -422,6 +422,7 @@ mod tests {
     #[test]
     fn downloads_are_bounded_and_http_errors_fail_closed() -> Result<()> {
         use std::net::TcpListener;
+        let _ = rustls::crypto::ring::default_provider().install_default();
         for status in ["200 OK", "404 Not Found"] {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let address = listener.local_addr()?;

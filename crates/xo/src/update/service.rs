@@ -632,6 +632,7 @@ fn load_plist(path: &Path) -> Result<Option<serde_json::Value>> {
 fn powershell(script: &str) -> Result<serde_json::Value> {
     let script = format!("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); {script}");
     let output = Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()?;
     ensure!(

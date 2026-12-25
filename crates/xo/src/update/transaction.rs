@@ -582,7 +582,9 @@ fn quote_powershell_path(path: &Path) -> Result<String> {
 
 #[cfg(windows)]
 fn windows_powershell(script: &str) -> Result<String> {
-    let output = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}")]).output()?;
+    // A caller hosted in pwsh 7 exports its .NET-Core module directories.
+    // Windows PowerShell 5 must discover its own compatible system modules.
+    let output = std::process::Command::new("powershell.exe").env_remove("PSModulePath").args(["-NoProfile", "-NonInteractive", "-Command", &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}")]).output()?;
     ensure!(
         output.status.success(),
         "cannot preserve Windows ACLs; use the installation's owning account/manager: {}",

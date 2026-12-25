@@ -29,7 +29,10 @@ def windows_acl(path: Path) -> str:
         value = value[len("\\\\?\\"):]
     quoted = "'" + value.replace("'", "''") + "'"
     script = f"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); (Get-Acl -LiteralPath {quoted}).Sddl"
-    return subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]).decode("utf-8").strip()
+    # Windows normalizes os.environ keys to uppercase; a plain dict is not
+    # case-insensitive, unlike CreateProcess/Rust's environment handling.
+    env = {key: value for key, value in os.environ.items() if key.casefold() != "psmodulepath"}
+    return subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], env=env).decode("utf-8").strip()
 
 
 def run(binary: Path) -> None:

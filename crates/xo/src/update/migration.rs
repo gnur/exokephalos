@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -61,18 +60,14 @@ pub fn plan(request: &Request) -> Result<Plan> {
         let source = std::fs::read_to_string(&input.path)?;
         let migration = xo_config::migrate(input.kind, &source)
             .with_context(|| format!("configuration {}", input.path.display()))?;
-        let mut candidate = tempfile::NamedTempFile::new()?;
-        candidate.write_all(migration.document.as_bytes())?;
         let validation = match input.kind {
             Kind::Native => {
                 crate::config::XoConfig::inspect(&migration.document, &request.home).map(|_| ())
             }
-            Kind::Syncd => xo_config::syncd::SyncdConfig::load_optional(
-                candidate.path(),
-                true,
-                Some(&request.home),
-            )
-            .map(|_| ()),
+            Kind::Syncd => {
+                xo_config::syncd::SyncdConfig::inspect(&migration.document, Some(&request.home))
+                    .map(|_| ())
+            }
         };
         validation.with_context(|| format!("configuration {}; validate the edited candidate with the target `{} config-check --config CANDIDATE_PATH`", input.path.display(), if input.kind == Kind::Native { "xo" } else { "xo-syncd" }))?;
         files.push(FilePlan {

@@ -35,6 +35,28 @@ def windows_acl(path: Path) -> str:
     return subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], env=env).decode("utf-8").strip()
 
 
+def windows_acl_policy(path: Path) -> dict:
+    value = str(path.resolve())
+    if value.startswith("\\\\?\\UNC\\"):
+        value = "\\\\" + value[len("\\\\?\\UNC\\"):]
+    elif value.startswith("\\\\?\\"):
+        value = value[len("\\\\?\\"):]
+    quoted = "'" + value.replace("'", "''") + "'"
+    script = (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); "
+        f"$acl=Get-Acl -LiteralPath {quoted}; "
+        "$sid=[System.Security.Principal.SecurityIdentifier]; "
+        "$rules=@($acl.GetAccessRules($true,$true,$sid) | ForEach-Object { "
+        "[pscustomobject]@{sid=$_.IdentityReference.Value; rights=[int]$_.FileSystemRights; "
+        "type=[int]$_.AccessControlType; inheritance=[int]$_.InheritanceFlags; "
+        "propagation=[int]$_.PropagationFlags; inherited=$_.IsInherited} }); "
+        "[pscustomobject]@{owner=$acl.GetOwner($sid).Value; group=$acl.GetGroup($sid).Value; "
+        "protected=$acl.AreAccessRulesProtected; rules=$rules} | ConvertTo-Json -Depth 4 -Compress"
+    )
+    env = {key: value for key, value in os.environ.items() if key.casefold() != "psmodulepath"}
+    return json.loads(subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], env=env))
+
+
 def run(binary: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="xo-update-smoke-") as temporary:
         root = Path(temporary).resolve()
@@ -74,6 +96,7 @@ def run(binary: Path) -> None:
         work.mkdir(mode=0o700)
         shutil.copy2(binary, work / ("helper" + suffix))
         replacements = []
+        expected_policies = []
         for index, destination in enumerate([installed, config]):
             backup = work / f"backup-{index}"
             candidate = work / f"candidate-{index}"
@@ -91,6 +114,7 @@ def run(binary: Path) -> None:
                 entry.update(mode=metadata.st_mode, uid=metadata.st_uid, gid=metadata.st_gid)
             else:
                 entry["acl"] = windows_acl(destination)
+                expected_policies.append(windows_acl_policy(destination))
             replacements.append(entry)
             # copyfile preserves the existing executable's permissions.
             shutil.copyfile(candidate, destination)
@@ -106,8 +130,13 @@ def run(binary: Path) -> None:
         assert all(Path(entry["backup"]).exists() for entry in replacements)
         if os.name == "nt":
             assert "Completed" in (work / "result.txt").read_text()
-            for entry in replacements:
-                assert windows_acl(Path(entry["path"])) == entry["acl"]
+            for entry, expected in zip(replacements, expected_policies):
+                # Windows can normalize SDDL bookkeeping flags. Preserve the
+                # complete authorization policy, including ACE order, owner,
+                # group and inheritance/protection, not its textual encoding.
+                actual = windows_acl_policy(Path(entry["path"]))
+                assert actual == expected, {"expected_policy": expected, "actual_policy": actual,
+                                            "expected_sddl": entry["acl"], "actual_sddl": windows_acl(Path(entry["path"]))}
         print("Updater target protocol, manual blocker, binary/config recovery and native handoff passed.")
 
 

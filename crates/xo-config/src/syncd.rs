@@ -38,7 +38,12 @@ impl SyncdConfig {
             }
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
-        let mut config = Parser::new(&source).parse()?;
+        Self::inspect(&source, home)
+    }
+
+    /// Validate without writing a temporary config or opening workspace state.
+    pub fn inspect(source: &str, home: Option<&Path>) -> Result<Self> {
+        let mut config = Parser::new(source).parse()?;
         if config.schema != CURRENT_SCHEMA {
             bail!(
                 "unsupported xo-syncd configuration schema {}",

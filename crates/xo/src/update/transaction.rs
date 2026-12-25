@@ -125,14 +125,19 @@ pub fn workspace(installation: &Path) -> Result<PathBuf> {
         sync_directory(installation)?;
     }
     std::fs::create_dir(&directory)?;
+    make_private(&directory)?;
+    Ok(directory)
+}
+
+pub fn make_private(directory: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(windows)]
-    private_windows_directory(&directory)?;
-    Ok(directory)
+    private_windows_directory(directory)?;
+    Ok(())
 }
 
 pub fn prepare(
@@ -496,6 +501,12 @@ fn rollback_with(
 fn install(source: &Path, replacement: &Replacement) -> Result<()> {
     let parent = replacement.path.parent().context("destination parent")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(windows)]
+    if let Some(acl) = &replacement.acl {
+        // Restrict the still-empty file before writing configuration contents,
+        // even when its parent is a shared installation/config directory.
+        set_windows_acl(temporary.path(), acl)?;
+    }
     std::io::copy(&mut File::open(source)?, &mut temporary)?;
     #[cfg(unix)]
     {
@@ -511,14 +522,27 @@ fn install(source: &Path, replacement: &Replacement) -> Result<()> {
             std::fs::Permissions::from_mode(replacement.mode),
         )?;
     }
-    #[cfg(windows)]
-    if let Some(acl) = &replacement.acl {
-        set_windows_acl(temporary.path(), acl)?;
-    }
     temporary.flush()?;
     temporary.as_file().sync_all()?;
+    #[cfg(windows)]
+    {
+        // ReplaceFile preserves destination security/metadata; a generic
+        // MoveFileEx overwrite may reapply directory inheritance instead.
+        let source = temporary.into_temp_path();
+        replace_windows_file(&source, &replacement.path)?;
+    }
+    #[cfg(not(windows))]
     temporary.persist(&replacement.path)?;
     sync_directory(parent)
+}
+
+#[cfg(windows)]
+fn replace_windows_file(source: &Path, destination: &Path) -> Result<()> {
+    windows_powershell(&format!(
+        "$source={}; $destination={}; if ([System.IO.File]::Exists($destination)) {{ [System.IO.File]::Replace($source,$destination,$null) }} else {{ [System.IO.File]::Move($source,$destination) }}",
+        quote_powershell_path(source)?, quote_powershell_path(destination)?
+    )).context("replace Windows destination while preserving its security metadata")?;
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -157,6 +157,7 @@ pub fn run(options: &Options) -> Result<Outcome> {
         selected.tag_name
     );
     let temporary = tempfile::tempdir()?;
+    transaction::make_private(temporary.path())?;
     let manifest = release::manifest(&client, &selected, temporary.path())?;
     if options.check {
         println!(
